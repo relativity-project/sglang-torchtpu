@@ -215,8 +215,10 @@ class TpuInklingSconvBackend(TpuGDNAttnBackend):
     ) -> torch.Tensor:
         """y ``[T, dim]`` for x ``[T, dim]``; updates the stream's state slots.
 
-        ``decode_weight`` [dim, W], optional for a static stream with the residual: its
-        weight with the residual tap and the scale folded in, which decode uses."""
+        ``decode_weight`` [dim, W], optional with the residual: for a static stream its
+        weight with the residual tap and the scale folded in, which decode uses; for a
+        dynamic one its static taps in tap order with the residual tap, unscaled, to which
+        a decode kernel adds the dynamic taps before scaling."""
         state = self.sconv_state(layer_id=layer_id, stream=stream)
         if not _pallas_sconv():
             return self._xla_conv(

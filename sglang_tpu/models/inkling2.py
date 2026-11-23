@@ -542,6 +542,14 @@ class Inkling2ShortConv(ConvStateModule):
             )
             self.static_w.weight_loader = self._load_cols
             self.weight_proj.weight_loader = self._load_rows
+            # [dim, W] static taps in tap order with the residual (the new token's
+            # tap + 1), unscaled: a decode kernel adds the dynamic taps and scales
+            # by (2W+1)^-0.5. Filled after loading.
+            self.register_buffer(
+                "decode_weight",
+                torch.zeros(dim, kernel_size, dtype=torch.bfloat16),
+                persistent=False,
+            )
         else:
             self.weight = nn.Parameter(
                 torch.empty(dim, 1, kernel_size), requires_grad=False
@@ -558,7 +566,11 @@ class Inkling2ShortConv(ConvStateModule):
         self.state_layer: Optional[int] = None
 
     def prepare_derived(self) -> None:
-        if not self.is_dynamic:
+        if self.is_dynamic:
+            w = self.static_w.data.float().flip(0).T.contiguous()
+            w[:, -1] += 1.0
+            self.decode_weight.copy_(w)
+        else:
             w = self.weight.data.reshape(self.dim, self.kernel_size).float()
             w[:, -1] += 1.0
             self.decode_weight.copy_(w * (self.kernel_size + 1) ** -0.5)
@@ -604,6 +616,7 @@ class Inkling2ShortConv(ConvStateModule):
             stream=int(self.stream),
             weight=self.static_w,
             dyn=dyn.view(x.shape[0], self.n_heads, self.kernel_size),
+            decode_weight=self.decode_weight,
         )
 
 
