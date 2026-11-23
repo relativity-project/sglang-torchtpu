@@ -124,14 +124,17 @@ def _l2_clip(x, threshold, scale=None, tau=None):
     value = x.float()
     if scale is not None:
         value = value * scale.float()
-    # min(1, threshold / |value|) with the epsilon under the root, and tau on the
-    # [T, H, 1] factor: fewer ops than the norm, the division and a second pass over
-    # the whole tensor (one rounding to x.dtype instead of two).
-    sumsq = value.square().sum(dim=-1, keepdim=True)
-    factor = (threshold * torch.rsqrt(sumsq + _L2_CLIP_EPS**2)).clamp(max=1.0)
+    # value * min(1, threshold / |value|_2) is sign(value) min(|value|, c |y|) for y = value / rms(value),
+    # c = threshold / sqrt(D): one RMS norm and a few element-wise ops instead of a sum of squares, its root and
+    # the clamp, one op each.
+    dim = value.shape[-1]
+    normed = _rms(value, _L2_CLIP_EPS**2 / dim)
+    clipped = torch.sign(value) * torch.minimum(
+        value.abs(), (threshold / dim**0.5) * normed.abs()
+    )
     if tau is not None:
-        factor = factor * tau[:, None, None]
-    return (value * factor).to(x.dtype)
+        clipped = clipped * tau[:, None, None]
+    return clipped.to(x.dtype)
 
 
 def _log_scaling_tau(positions, n_floor, alpha):
