@@ -155,14 +155,14 @@ def _inv_rms(x: torch.Tensor) -> torch.Tensor:
 _STACKED_ATTN_RES_MAX_TOKENS = 512
 
 
-def _attend_stacked(stacked, inv, q, *, normalize_values):
+def _attend_stacked(stacked, normed, q, *, normalize_values):
     """[T, Q, D] attention of query columns q [D, Q] (scaled) over sources stacked token-major
-    [T, n, D] with inverse RMS inv [T, n], softmax over the sources. Token-major, the weighted
-    sum is one matmul batched over tokens; source-major, it permuted the whole stack first."""
-    probs = torch.softmax((stacked @ q) * inv[..., None], dim=1)  # [T, n, Q]
-    if normalize_values:
-        probs = probs * inv[..., None]
-    return probs.transpose(1, 2) @ stacked
+    [T, n, D], whose RMS-normalized copy ``normed`` gives the logits (and the values with
+    normalize_values), softmax over the sources. Token-major, the weighted sum is one matmul
+    batched over tokens; one RMS norm of the stack replaces a mean over its rows (a core per
+    tile row) and two scalings by the inverse RMS."""
+    probs = torch.softmax(normed @ q, dim=1)  # [T, n, Q]
+    return probs.transpose(1, 2) @ (normed if normalize_values else stacked)
 
 
 def _query_columns(queries: torch.Tensor) -> torch.Tensor:
@@ -185,8 +185,8 @@ def _block_attn_res(
     sources = [*blocks, last]
     if partial.shape[0] <= _STACKED_ATTN_RES_MAX_TOKENS:
         stacked = torch.stack([s.float() for s in sources], dim=1)
-        inv = torch.rsqrt(stacked.square().mean(dim=-1) + _ATTN_RES_EPS)
-        out = _attend_stacked(stacked, inv, q, normalize_values=normalize_values)
+        normed = _rms(stacked, _ATTN_RES_EPS)
+        out = _attend_stacked(stacked, normed, q, normalize_values=normalize_values)
         return tuple(out.unbind(1))
     inv = [*block_inv_rms, *(_inv_rms(s) for s in sources[len(block_inv_rms) :])]
     # [T, Q, n] logits: one small matmul per source.
@@ -402,8 +402,8 @@ class _LoopMessages:
     """Messages of one finished pass: attention residuals over the blocks it wrote."""
 
     def __init__(self, sources: tuple[torch.Tensor, ...]):
-        self.stacked = torch.stack([s.float() for s in sources], dim=1)
-        self.inv_rms = torch.rsqrt(self.stacked.square().mean(dim=-1) + _ATTN_RES_EPS)
+        # The sources RMS-normalized: the messages' logits and values.
+        self.normed = _rms(torch.stack([s.float() for s in sources], dim=1), _ATTN_RES_EPS)
 
     def mix(self, destinations, query_cols, down_t, gain_t, forget_t) -> torch.Tensor:
         """[len(destinations), T, W] fp32: each destination with its message mixed in.
@@ -411,7 +411,7 @@ class _LoopMessages:
         query_cols [W, Q] are the messages' scaled queries, down_t [Q, 2W, rank],
         gain_t and forget_t [Q, rank, W] the controllers' transposed weights."""
         messages = _attend_stacked(
-            self.stacked, self.inv_rms, query_cols, normalize_values=True
+            self.normed, self.normed, query_cols, normalize_values=True
         ).transpose(0, 1)
         if all(d is destinations[0] for d in destinations):
             # A local layer's one input stream for Q, K and V: broadcast, not copies.
