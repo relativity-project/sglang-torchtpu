@@ -60,6 +60,7 @@ from sglang.tml.config import Inkling2MMConfig, Inkling2ModelConfig
 from sglang_tpu.compilation.hybrid_linear_direct_compile import ConvStateModule
 from sglang_tpu.envs import envs
 from sglang_tpu.inkling2_l2_clip import l2_clip_tpu, supports_l2_clip
+from sglang_tpu.inkling2_route import route_tpu, supports_route
 from sglang_tpu.inkling2_attn_res import (
     attn_res_norm_tpu,
     attn_res_tpu,
@@ -753,11 +754,13 @@ class Inkling2Attention(nn.Module):
         return out.split(self.split_sizes, dim=-1)[:6]
 
     def _project_sources(self, sources: AttentionSources):
-        q_proj = self._project(sources.q)
+        """The query source's whole projection, then q, k, v, r, gate and sink."""
+        q_out, _ = self.qkvr(sources.q)
+        q_proj = q_out.split(self.split_sizes, dim=-1)[:6]
         k_proj = q_proj if sources.k is sources.q else self._project(sources.k)
         v_proj = q_proj if sources.v is sources.q else self._project(sources.v)
         q, _, _, r, gate, sink = q_proj
-        return q, k_proj[1], v_proj[2], r, gate, sink
+        return q_out, q, k_proj[1], v_proj[2], r, gate, sink
 
     def forward(
         self,
@@ -776,8 +779,11 @@ class Inkling2Attention(nn.Module):
             return self._forward(sources, positions, forward_batch, attn)
 
     def _forward(self, sources: AttentionSources, positions, forward_batch, attn):
-        q, k, v, r, gate, sink = self._project_sources(sources)
+        q_out, q, k, v, r, gate, sink = self._project_sources(sources)
         tokens = q.shape[0]
+        # A fused clip kernel reads q, r and the gate in place from the projection.
+        fused = supports_l2_clip(tokens)
+        offsets = [sum(self.split_sizes[:i]) for i in range(6)]
         k = self.k_sconv(k, None if self.is_local else sources.k)
         v = self.v_sconv(v, None if self.is_local else sources.v)
         tau = (
@@ -785,22 +791,46 @@ class Inkling2Attention(nn.Module):
             if self.is_local
             else _log_scaling_tau(positions, self.tau_floor, self.tau_alpha)
         )
-        q = _l2_clip(
-            q.view(tokens, self.heads, self.head_dim),
-            self.qk_clip,
-            self.q_clip_scale,
-            tau,
-        )
+        if fused:
+            q = l2_clip_tpu(
+                q_out,
+                group=self.head_dim,
+                threshold=self.qk_clip,
+                eps=_L2_CLIP_EPS,
+                scale=self.q_clip_scale,
+                row_scale=tau,
+                offset=offsets[0],
+                width=self.heads * self.head_dim,
+            ).view(tokens, self.heads, self.head_dim)
+        else:
+            q = _l2_clip(
+                q.view(tokens, self.heads, self.head_dim),
+                self.qk_clip,
+                self.q_clip_scale,
+                tau,
+            )
         k = _l2_clip(k.view(tokens, self.kv_heads, self.head_dim), self.qk_clip)
         v = v.view(tokens, self.kv_heads, self.head_dim)
         if self.v_norm_eps is not None:
             v = _rms(v, self.v_norm_eps).to(q.dtype)
-        r = _l2_clip(
-            r.view(tokens, self.heads, self.d_rel),
-            self.rel_clip,
-            self.rel_clip_scale,
-            tau,
-        )
+        if fused:
+            r = l2_clip_tpu(
+                q_out,
+                group=self.d_rel,
+                threshold=self.rel_clip,
+                eps=_L2_CLIP_EPS,
+                scale=self.rel_clip_scale,
+                row_scale=tau,
+                offset=offsets[3],
+                width=self.heads * self.d_rel,
+            ).view(tokens, self.heads, self.d_rel)
+        else:
+            r = _l2_clip(
+                r.view(tokens, self.heads, self.d_rel),
+                self.rel_clip,
+                self.rel_clip_scale,
+                tau,
+            )
         out = attn(
             q.reshape(tokens, -1),
             k.reshape(tokens, -1),
@@ -811,7 +841,18 @@ class Inkling2Attention(nn.Module):
             rel_proj=self.rel_logits_proj.proj,
             token_sink=sink,
         )
-        out = (out.float() * torch.sigmoid(gate.float())).to(q.dtype)
+        if fused:
+            # out * sigmoid(gate) in FP32: an unclipped "clip" with a gate.
+            out = l2_clip_tpu(
+                out.reshape(tokens, -1),
+                group=32,
+                threshold=float("inf"),
+                eps=0.0,
+                gate=q_out,
+                gate_offset=offsets[4],
+            )
+        else:
+            out = (out.float() * torch.sigmoid(gate.float())).to(q.dtype)
         out, _ = self.wo_ud(out)
         return out
 
@@ -907,6 +948,13 @@ class Inkling2MoE(nn.Module):
     def forward(
         self, x: torch.Tensor, num_token_non_padded: Optional[torch.Tensor]
     ) -> torch.Tensor:
+        if supports_route(x.shape[0], self.num_experts, self.top_k):
+            logits = torch.nn.functional.linear(x.float(), self.gate_weight_f32)
+            weights, ids = route_tpu(
+                logits, self.selection_bias, self.top_k, self.route_scale, num_token_non_padded
+            )
+            topk = StandardTopKOutput(topk_weights=weights, topk_ids=ids, router_logits=logits)
+            return self.experts(x, topk)
         tp = get_parallel().attn_tp_size
         if tp > 1 and x.shape[0] >= _SHARDED_ROUTE_MIN_TOKENS and x.shape[0] % tp == 0:
             topk = self._route_sharded(x)

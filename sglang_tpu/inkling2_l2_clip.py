@@ -24,8 +24,14 @@ def l2_clip_tpu(
     eps: float,
     scale: Optional[torch.Tensor] = None,
     row_scale: Optional[torch.Tensor] = None,
+    offset: int = 0,
+    width: Optional[int] = None,
+    gate: Optional[torch.Tensor] = None,
+    gate_offset: int = 0,
 ) -> torch.Tensor:
-    """[T, N] in x's dtype: v = x * scale (fp32 [N]), then each group of `group`
-    columns times min(1, threshold / sqrt(sum(v^2) + eps^2)), times row_scale
-    (fp32 [T]) per row. See supports_l2_clip."""
+    """[T, width] in x's dtype: v = x[:, offset : offset + width] * scale (fp32
+    [width]), then each group of `group` columns times min(1, threshold /
+    sqrt(sum(v^2) + eps^2)) (none for an infinite threshold), times row_scale
+    (fp32 [T]) per row and sigmoid(gate[:, gate_offset : gate_offset + width]).
+    See supports_l2_clip."""
     raise NotImplementedError("no fused L2 clip kernel on this backend")
