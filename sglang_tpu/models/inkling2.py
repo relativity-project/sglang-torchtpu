@@ -478,8 +478,21 @@ class Inkling2ShortConv(ConvStateModule):
                 torch.empty(dim, 1, kernel_size), requires_grad=False
             )
             self.weight.weight_loader = self._load_rows
+            # [dim, W] decode weight with the residual (the new token's tap + 1) and the
+            # scale folded in, filled after loading, so no decode step computes them.
+            self.register_buffer(
+                "decode_weight",
+                torch.zeros(dim, kernel_size, dtype=torch.bfloat16),
+                persistent=False,
+            )
         # Conv-state layer of the current loop visit; None is layer_id.
         self.state_layer: Optional[int] = None
+
+    def prepare_derived(self) -> None:
+        if not self.is_dynamic:
+            w = self.weight.data.reshape(self.dim, self.kernel_size).float()
+            w[:, -1] += 1.0
+            self.decode_weight.copy_(w * (self.kernel_size + 1) ** -0.5)
 
     @contextlib.contextmanager
     def state_layer_override(self, layer: int):
@@ -507,7 +520,11 @@ class Inkling2ShortConv(ConvStateModule):
         layer_id = self.layer_id if self.state_layer is None else self.state_layer
         if not self.is_dynamic:
             return backend.run_sconv(
-                x, layer_id=layer_id, stream=int(self.stream), weight=self.weight
+                x,
+                layer_id=layer_id,
+                stream=int(self.stream),
+                weight=self.weight,
+                decode_weight=self.decode_weight,
             )
         dyn = torch.nn.functional.linear(
             dynamic_input.to(x.dtype), self.weight_proj.to(x.dtype)

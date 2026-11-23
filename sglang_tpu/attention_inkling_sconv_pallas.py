@@ -211,12 +211,21 @@ class TpuInklingSconvBackend(TpuGDNAttnBackend):
         weight: torch.Tensor,
         dyn: Optional[torch.Tensor] = None,
         use_residual: bool = True,
+        decode_weight: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        """y ``[T, dim]`` for x ``[T, dim]``; updates the stream's state slots."""
+        """y ``[T, dim]`` for x ``[T, dim]``; updates the stream's state slots.
+
+        ``decode_weight`` [dim, W], optional for a static stream with the residual: its
+        weight with the residual tap and the scale folded in, which decode uses."""
         state = self.sconv_state(layer_id=layer_id, stream=stream)
         if not _pallas_sconv():
             return self._xla_conv(
-                x, state, weight=weight, dyn=dyn, use_residual=use_residual
+                x,
+                state,
+                weight=weight,
+                dyn=dyn,
+                use_residual=use_residual,
+                decode_weight=decode_weight,
             )
         # Read before the conv rewrites the slot rows a window may reach back into.
         snapshot = self._track_snapshot(x, state)
@@ -261,13 +270,13 @@ class TpuInklingSconvBackend(TpuGDNAttnBackend):
         live = (ends >= 0) & (track_slots > 0)
         return track_slots, window, live
 
-    def _xla_conv(self, x, state, *, weight, dyn, use_residual):
+    def _xla_conv(self, x, state, *, weight, dyn, use_residual, decode_weight=None):
         # Each path writes its radix snapshot rows with its own slot rows: one in-place write per stream.
         args = dict(state=state, weight=weight, dyn=dyn, use_residual=use_residual)
         if self._num_spec_tokens:
             return self._xla_sconv_verify(x, **args)
         if self._is_decode:
-            return self._xla_sconv_decode(x, **args)
+            return self._xla_sconv_decode(x, decode_weight=decode_weight, **args)
         return self._xla_sconv(x, snapshot=self._track_snapshot(x, state), **args)
 
     def _pallas_conv(self, x, state, *, weight, dyn, use_residual):
@@ -392,7 +401,9 @@ class TpuInklingSconvBackend(TpuGDNAttnBackend):
         )
         return y
 
-    def _xla_sconv_decode(self, x, *, state, weight, dyn, use_residual):
+    def _xla_sconv_decode(
+        self, x, *, state, weight, dyn, use_residual, decode_weight=None
+    ):
         """``_xla_sconv`` for one new token per request: no per-row sequence lookup or gathers."""
         num_seqs, dim = x.shape
         kernel_size = dyn.shape[2] if dyn is not None else weight.shape[-1]
@@ -406,12 +417,16 @@ class TpuInklingSconvBackend(TpuGDNAttnBackend):
         window = torch.cat((old, x.float()[:, None]), dim=1)
         if dyn is None:
             # The residual (the new token's tap + 1) and the scale folded into the
-            # weights, which depend only on parameters, so they are computed once.
-            w = weight.reshape(dim, kernel_size).float().T
-            scale = (kernel_size + int(use_residual)) ** -0.5
-            if use_residual:
-                w = torch.cat((w[:-1], w[-1:] + 1.0))
-            acc = (window * (w * scale)[None]).sum(1)
+            # weights: the model's decode_weight, computed once after loading.
+            if decode_weight is not None and use_residual:
+                w = decode_weight.float().T
+            else:
+                w = weight.reshape(dim, kernel_size).float().T
+                scale = (kernel_size + int(use_residual)) ** -0.5
+                if use_residual:
+                    w = torch.cat((w[:-1], w[-1:] + 1.0))
+                w = w * scale
+            acc = (window * w[None]).sum(1)
             self._write_decode_state(
                 state, slots, window[:, 1:].reshape(num_seqs, hist * dim)
             )
