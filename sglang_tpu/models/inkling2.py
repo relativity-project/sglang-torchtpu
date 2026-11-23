@@ -366,10 +366,15 @@ class _LoopMessages:
         rows = _SIDE_ROWS[side]
         messages = self._messages(self.scaled_queries[layer, rows])
         down, gain, forget = (w[rows] for w in weights)
-        dest = torch.stack([d.float() for d in destinations])
+        if all(d is destinations[0] for d in destinations):
+            # A local layer's one input stream for Q, K and V: broadcast, not copies.
+            dest = destinations[0].float()[None]
+        else:
+            dest = torch.stack([d.float() for d in destinations])
+        dest_normed = _rms(dest, _CONTROLLER_EPS).to(torch.bfloat16)
         normed = torch.cat(
             (
-                _rms(dest, _CONTROLLER_EPS).to(torch.bfloat16),
+                dest_normed.expand(messages.shape[0], -1, -1),
                 _rms(messages, _CONTROLLER_EPS).to(torch.bfloat16),
             ),
             dim=-1,
@@ -516,7 +521,10 @@ class Inkling2Attention(nn.Module):
             self.heads * self.head_dim,
             self.heads,
         ]
-        pad = -sum(self.split_sizes) % 8
+        # A width of whole 128-lane groups makes every split's head view (128 wide, and
+        # d_rel = 16 for r) a reshape and slice; a width only a multiple of 8 made
+        # torch_tpu lower r's view as a shift of the flattened projection.
+        pad = -sum(self.split_sizes) % 128
         if pad:
             self.split_sizes.append(pad)
         self.qkvr = MergedColumnParallelLinear(
@@ -828,18 +836,37 @@ class Inkling2DecoderLayer(nn.Module):
             if layer_id in config.loop_core_layers
             else None
         )
-        # (down, gain, forget) stacked over _CONTROLLER_MODULES, set after loading.
-        self.controller_weights: Optional[tuple[torch.Tensor, ...]] = None
+        # (down, gain, forget) stacked over _CONTROLLER_MODULES, filled after loading.
+        # Buffers, so that the compiled forward takes them as inputs.
+        if self.controllers is not None:
+            width, rank = config.hidden_size, config.loop_config["gate_rank"]
+            count = len(_CONTROLLER_MODULES)
+            for name, shape in (
+                ("down", (count, rank, 2 * width)),
+                ("gain", (count, width, rank)),
+                ("forget", (count, width, rank)),
+            ):
+                self.register_buffer(
+                    f"controller_{name}",
+                    torch.zeros(shape, dtype=torch.bfloat16),
+                    persistent=False,
+                )
+
+    @property
+    def controller_weights(self) -> tuple[torch.Tensor, ...]:
+        return (self.controller_down, self.controller_gain, self.controller_forget)
 
     def stack_controllers(self) -> None:
         if self.controllers is None:
             return
-        self.controller_weights = tuple(
-            torch.stack(
-                [getattr(self.controllers[m], name).data for m in _CONTROLLER_MODULES]
+        for name, buffer in zip(
+            ("down_weight", "gain_weight", "forget_weight"), self.controller_weights
+        ):
+            buffer.copy_(
+                torch.stack(
+                    [getattr(self.controllers[m], name).data for m in _CONTROLLER_MODULES]
+                )
             )
-            for name in ("down_weight", "gain_weight", "forget_weight")
-        )
 
     def _sources(self, state: _AttnResState, messages, core_layer: int):
         norms = (
@@ -947,7 +974,15 @@ class Inkling2TextModel(nn.Module):
                 param.weight_loader = lambda p, loaded: p.data.copy_(
                     loaded[: p.shape[0]]
                 )
-        self.loop_scaled_queries: Optional[torch.Tensor] = None
+            # The message queries, scaled; filled after loading.
+            self.register_buffer(
+                "loop_scaled_queries",
+                torch.zeros(
+                    (len(config.loop_core_layers), len(_CONTROLLER_MODULES), shape[1]),
+                    dtype=torch.float32,
+                ),
+                persistent=False,
+            )
         self.norm = Inkling2RMSNorm(
             config.hidden_size,
             config.rms_norm_eps,
@@ -965,14 +1000,12 @@ class Inkling2TextModel(nn.Module):
         """Stack the message controllers and scale the message queries after loading."""
         if self.config.loop_config is None:
             return
-        scaled = _scaled_loop_queries(
-            self.middle_cycle_cross_pass_queries.data,
-            self.middle_cycle_cross_pass_kv_queries.data,
+        self.loop_scaled_queries.copy_(
+            _scaled_loop_queries(
+                self.middle_cycle_cross_pass_queries.data,
+                self.middle_cycle_cross_pass_kv_queries.data,
+            )
         )
-        if self.loop_scaled_queries is None:
-            self.loop_scaled_queries = scaled
-        else:
-            self.loop_scaled_queries.copy_(scaled)
         for layer in self.layers:
             layer.stack_controllers()
 

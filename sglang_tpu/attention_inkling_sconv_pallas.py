@@ -513,7 +513,8 @@ class TpuInklingHybridAttnBackend(HybridLinearAttnBackend):
 def build_inkling_hybrid_backend(
     runner: "ModelRunner", full_attn_backend
 ) -> TpuInklingHybridAttnBackend:
-    num_layers = runner.model_config.num_hidden_layers
+    # Every attention cache layer, including a looped model's later passes' layers.
+    num_layers = runner.model_config.num_attention_layers
     return TpuInklingHybridAttnBackend(
         full_attn_backend, TpuInklingSconvBackend(runner), list(range(num_layers))
     )
