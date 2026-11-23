@@ -17,6 +17,7 @@ logger = logging.getLogger(__name__)
     "InklingForConditionalGeneration",
     "InklingForConditionalGenerationMTP",
     "Inkling2ForConditionalGeneration",
+    "Inkling2LoopForConditionalGeneration",
 )
 def _inkling_overrides(server_args: Any, hf_config: Any) -> dict:
     """Inkling architecture defaults: SWA / mamba KV-pool ratios tuned for the

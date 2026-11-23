@@ -410,6 +410,7 @@ _MAMBA_EXTRA_BUFFER_ARCHS = frozenset(
         "InklingForConditionalGeneration",
         "InklingForConditionalGenerationMTP",
         "Inkling2ForConditionalGeneration",
+        "Inkling2LoopForConditionalGeneration",
     }
 )
 

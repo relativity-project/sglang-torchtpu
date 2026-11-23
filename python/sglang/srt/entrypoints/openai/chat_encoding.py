@@ -145,7 +145,7 @@ def resolve_chat_encoding_spec(
     # Inkling has no Jinja chat_template and uses a tiktoken base + a special-token
     # overlay + negative MM placeholders, so it can't go through apply_chat_template;
     # render input_ids directly via the Inkling renderer (serving_chat._encode_messages).
-    if "Inkling2ForConditionalGeneration" in arch:
+    if "Inkling2ForConditionalGeneration" in arch or "Inkling2LoopForConditionalGeneration" in arch:
         return "inkling2"
     if "InklingForConditionalGeneration" in arch:
         return "inkling"

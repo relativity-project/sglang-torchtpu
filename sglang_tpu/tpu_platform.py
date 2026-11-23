@@ -859,7 +859,9 @@ def _register_models() -> None:
 
 # Ports that serve correctly only through the direct tracer: the Dynamo path
 # lowers their compiled forward wrong (garbage prefill, layout dependent).
-_DIRECT_TRACER_ARCHITECTURES = frozenset({"Inkling2ForConditionalGeneration"})
+_DIRECT_TRACER_ARCHITECTURES = frozenset(
+    {"Inkling2ForConditionalGeneration", "Inkling2LoopForConditionalGeneration"}
+)
 
 
 def _resolve_compile_tracer(server_args) -> None:

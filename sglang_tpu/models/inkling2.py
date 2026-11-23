@@ -10,10 +10,19 @@ Attention runs on the RPA v3 Pallas kernel with its relative-bias and
 per-token-sink inputs; short convolutions run on the TPU sconv backend; experts
 run through FusedMoE with the checkpoint's per-layer NVFP4 / MXFP8 precision
 (sglang_tpu/models/inkling2_quant.py). Vision and the MTP draft are not served.
+
+Looped checkpoints (Inkling-2-Mini, ``loop_config``) run the core layers
+``[core_start, core_end)`` ``num_passes`` times. Every pass restarts from the
+prelude's residual stream and reads the previous pass through messages, attention
+residuals over the blocks that pass wrote, which per-layer low-rank controllers mix
+into the attention and MLP inputs. Each pass has its own KV cache layers and every
+layer visit its own conv state (``Inkling2ModelConfig.cache_layer_id`` and
+``conv_layer_id``).
 """
 
 from __future__ import annotations
 
+import contextlib
 import logging
 from typing import Iterable, NamedTuple, Optional
 
@@ -194,12 +203,18 @@ class Inkling2AttnRes(nn.Module):
 class _AttnResState:
     """Residual blocks of one forward pass; layers append in order."""
 
-    def __init__(self, attn_res: Inkling2AttnRes, partial: torch.Tensor):
+    def __init__(
+        self,
+        attn_res: Inkling2AttnRes,
+        partial: torch.Tensor,
+        blocks: Optional[list[torch.Tensor]] = None,
+        block_inv_rms: Optional[list[torch.Tensor]] = None,
+    ):
         self.attn_res = attn_res
         self.partial = partial
-        self.blocks: list[torch.Tensor] = []
+        self.blocks: list[torch.Tensor] = list(blocks or [])
         # Inverse RMS of each finished block, computed once when it is appended.
-        self.block_inv_rms: list[torch.Tensor] = []
+        self.block_inv_rms: list[torch.Tensor] = list(block_inv_rms or [])
 
     def _mix(self, blocks, partial, query, addend=None):
         return _block_attn_res(
@@ -293,6 +308,79 @@ class _AttnResState:
 
 
 # ----------------------------------------------------------------------------
+# Loop messages
+# ----------------------------------------------------------------------------
+
+# Controllers of a looped core layer, in the order of their stacked weights.
+_CONTROLLER_MODULES = ("attn", "k", "v", "mlp")
+# Rows of the stacked controllers (and of the message queries) for each side.
+_SIDE_ROWS = {"attn": slice(0, 3), "mlp": slice(3, 4)}
+_CONTROLLER_EPS = 1e-6
+
+
+class Inkling2MessageController(nn.Module):
+    def __init__(self, width: int, rank: int):
+        super().__init__()
+        self.down_weight = nn.Parameter(
+            torch.empty(rank, 2 * width, dtype=torch.bfloat16), requires_grad=False
+        )
+        self.gain_weight = nn.Parameter(
+            torch.empty(width, rank, dtype=torch.bfloat16), requires_grad=False
+        )
+        self.forget_weight = nn.Parameter(
+            torch.empty(width, rank, dtype=torch.bfloat16), requires_grad=False
+        )
+
+
+def _scaled_loop_queries(queries: torch.Tensor, kv_queries: torch.Tensor):
+    """(core layers, _CONTROLLER_MODULES, width) message queries times width**-0.5."""
+    stacked = torch.stack(
+        (queries[0::2], kv_queries[0::2], kv_queries[1::2], queries[1::2]), dim=1
+    )
+    return stacked.float() * (stacked.shape[-1] ** -0.5)
+
+
+class _LoopMessages:
+    """Messages of one finished pass: attention residuals over the blocks it wrote."""
+
+    def __init__(self, sources: tuple[torch.Tensor, ...], scaled_queries: torch.Tensor):
+        self.sources = [s.float() for s in sources]
+        self.inv_rms = [_inv_rms(s) for s in self.sources]
+        self.scaled_queries = scaled_queries
+
+    def _messages(self, queries: torch.Tensor) -> torch.Tensor:
+        """[Q, T, W] normalized-value attention over the sources for queries [Q, W]."""
+        q = queries.float().T
+        logits = torch.stack(
+            [(s @ q) * r[:, None] for s, r in zip(self.sources, self.inv_rms)], dim=-1
+        )
+        probs = torch.softmax(logits, dim=-1)
+        out = None
+        for i, (s, r) in enumerate(zip(self.sources, self.inv_rms)):
+            term = probs[:, :, i, None] * (s * r[:, None])[:, None, :]
+            out = term if out is None else out + term
+        return out.transpose(0, 1)
+
+    def mix(self, layer: int, destinations, weights, side: str) -> torch.Tensor:
+        """[len(destinations), T, W] fp32: each destination with its message mixed in."""
+        rows = _SIDE_ROWS[side]
+        messages = self._messages(self.scaled_queries[layer, rows])
+        down, gain, forget = (w[rows] for w in weights)
+        dest = torch.stack([d.float() for d in destinations])
+        normed = torch.cat(
+            (
+                _rms(dest, _CONTROLLER_EPS).to(torch.bfloat16),
+                _rms(messages, _CONTROLLER_EPS).to(torch.bfloat16),
+            ),
+            dim=-1,
+        )
+        hidden = torch.bmm(normed, down.transpose(1, 2)).to(torch.bfloat16)
+        gate = torch.tanh(torch.bmm(hidden, gain.transpose(1, 2)).float())
+        keep = 1.0 - torch.tanh(torch.bmm(hidden, forget.transpose(1, 2)).float())
+        return keep * dest + gate * messages
+
+
+# ----------------------------------------------------------------------------
 # Short convolution
 # ----------------------------------------------------------------------------
 
@@ -338,6 +426,16 @@ class Inkling2ShortConv(ConvStateModule):
                 torch.empty(dim, 1, kernel_size), requires_grad=False
             )
             self.weight.weight_loader = self._load_rows
+        # Conv-state layer of the current loop visit; None is layer_id.
+        self.state_layer: Optional[int] = None
+
+    @contextlib.contextmanager
+    def state_layer_override(self, layer: int):
+        previous, self.state_layer = self.state_layer, layer
+        try:
+            yield
+        finally:
+            self.state_layer = previous
 
     def _load_rows(self, param, loaded):
         rank, size = self.shard
@@ -354,16 +452,17 @@ class Inkling2ShortConv(ConvStateModule):
     def forward(self, x: torch.Tensor, dynamic_input: Optional[torch.Tensor] = None):
         # The kernel adds x_t and scales by (W+1)^-0.5, or (2W+1)^-0.5 with dyn.
         backend = get_attn_backend()
+        layer_id = self.layer_id if self.state_layer is None else self.state_layer
         if not self.is_dynamic:
             return backend.run_sconv(
-                x, layer_id=self.layer_id, stream=int(self.stream), weight=self.weight
+                x, layer_id=layer_id, stream=int(self.stream), weight=self.weight
             )
         dyn = torch.nn.functional.linear(
             dynamic_input.to(x.dtype), self.weight_proj.to(x.dtype)
         )
         return backend.run_sconv(
             x,
-            layer_id=self.layer_id,
+            layer_id=layer_id,
             stream=int(self.stream),
             weight=self.static_w,
             dyn=dyn.view(x.shape[0], self.n_heads, self.kernel_size),
@@ -465,15 +564,38 @@ class Inkling2Attention(nn.Module):
         self.v_sconv = Inkling2ShortConv(
             stream=SconvType.V_LOCAL if is_local else SconvType.V_FULL, **conv
         )
-        self.attn = RadixAttention(
-            self.heads,
-            self.head_dim,
-            self.scaling,
-            self.kv_heads,
-            layer_id,
-            sliding_window_size=config.sliding_window_size - 1 if is_local else -1,
-            prefix=add_prefix("attn", prefix),
+        # A looped core layer visits num_passes times. Each visit keeps its own
+        # conv state; KV is per pass too unless the passes share the cache.
+        num_passes = (
+            config.loop_config["num_passes"]
+            if layer_id in config.loop_core_layers
+            else 1
         )
+        self.conv_layer_ids = tuple(
+            config.conv_layer_id(layer_id, p) for p in range(num_passes)
+        )
+        pass_cache_layer_ids = [
+            config.cache_layer_id(layer_id, p) for p in range(num_passes)
+        ]
+        cache_layer_ids = list(dict.fromkeys(pass_cache_layer_ids))
+        self.pass_attn_index = tuple(
+            cache_layer_ids.index(i) for i in pass_cache_layer_ids
+        )
+        attention = [
+            RadixAttention(
+                self.heads,
+                self.head_dim,
+                self.scaling,
+                self.kv_heads,
+                cache_layer_id,
+                sliding_window_size=config.sliding_window_size - 1 if is_local else -1,
+                prefix=add_prefix("attn", prefix),
+            )
+            for cache_layer_id in cache_layer_ids
+        ]
+        self.attn = attention[0]
+        # Later passes' cache layers.
+        self.loop_attn = nn.ModuleList(attention[1:])
 
     def _head_param(self, heads, dim):
         param = nn.Parameter(torch.empty(heads, dim), requires_grad=False)
@@ -498,8 +620,22 @@ class Inkling2Attention(nn.Module):
         return q, k_proj[1], v_proj[2], r, gate, sink
 
     def forward(
-        self, sources: AttentionSources, positions, forward_batch: ForwardBatch
+        self,
+        sources: AttentionSources,
+        positions,
+        forward_batch: ForwardBatch,
+        pass_idx: int = 0,
     ):
+        index = self.pass_attn_index[pass_idx]
+        attn = self.attn if index == 0 else self.loop_attn[index - 1]
+        conv_layer_id = self.conv_layer_ids[pass_idx]
+        with (
+            self.k_sconv.state_layer_override(conv_layer_id),
+            self.v_sconv.state_layer_override(conv_layer_id),
+        ):
+            return self._forward(sources, positions, forward_batch, attn)
+
+    def _forward(self, sources: AttentionSources, positions, forward_batch, attn):
         q, k, v, r, gate, sink = self._project_sources(sources)
         tokens = q.shape[0]
         k = self.k_sconv(k, None if self.is_local else sources.k)
@@ -525,7 +661,7 @@ class Inkling2Attention(nn.Module):
             self.rel_l2_clip.scale,
             tau,
         )
-        out = self.attn(
+        out = attn(
             q.reshape(tokens, -1),
             k.reshape(tokens, -1),
             v.reshape(tokens, -1),
@@ -679,20 +815,88 @@ class Inkling2DecoderLayer(nn.Module):
         )
         self.attn_sconv = Inkling2ShortConv(stream=SconvType.ATTN, **full)
         self.mlp_sconv = Inkling2ShortConv(stream=SconvType.MLP, **full)
-
-    def forward(self, state: _AttnResState, positions, forward_batch: ForwardBatch):
-        if self.is_local:
-            (x,) = state.attention_input_normed(self.layer_id, (self.attn_norm,))
-            sources = AttentionSources(x, x, x)
-        else:
-            sources = AttentionSources(
-                *state.attention_input_normed(
-                    self.layer_id,
-                    (self.q_input_norm, self.k_input_norm, self.v_input_norm),
-                )
+        self.config = config
+        self.controllers = (
+            nn.ModuleDict(
+                {
+                    module: Inkling2MessageController(
+                        config.hidden_size, config.loop_config["gate_rank"]
+                    )
+                    for module in _CONTROLLER_MODULES
+                }
             )
-        attention = self.attn_sconv(self.attn(sources, positions, forward_batch))
-        mlp_input = state.mlp_input_normed(self.layer_id, attention, self.mlp_norm)
+            if layer_id in config.loop_core_layers
+            else None
+        )
+        # (down, gain, forget) stacked over _CONTROLLER_MODULES, set after loading.
+        self.controller_weights: Optional[tuple[torch.Tensor, ...]] = None
+
+    def stack_controllers(self) -> None:
+        if self.controllers is None:
+            return
+        self.controller_weights = tuple(
+            torch.stack(
+                [getattr(self.controllers[m], name).data for m in _CONTROLLER_MODULES]
+            )
+            for name in ("down_weight", "gain_weight", "forget_weight")
+        )
+
+    def _sources(self, state: _AttnResState, messages, core_layer: int):
+        norms = (
+            (self.attn_norm,)
+            if self.is_local
+            else (self.q_input_norm, self.k_input_norm, self.v_input_norm)
+        )
+        if messages is None:
+            if self.is_local:
+                (x,) = state.attention_input_normed(self.layer_id, norms)
+                return AttentionSources(x, x, x)
+            return AttentionSources(
+                *state.attention_input_normed(self.layer_id, norms)
+            )
+        # Later passes mix a separate message into each of the Q, K and V inputs,
+        # so a local layer's single input stream splits into three.
+        streams = state.attention_input(self.layer_id)
+        mixed = messages.mix(
+            core_layer,
+            streams * 3 if self.is_local else streams,
+            self.controller_weights,
+            "attn",
+        )
+        norms = norms * 3 if self.is_local else norms
+        return AttentionSources(*(n(x) for n, x in zip(norms, mixed.unbind(0))))
+
+    def forward(
+        self,
+        state: _AttnResState,
+        positions,
+        forward_batch: ForwardBatch,
+        pass_idx: int = 0,
+        messages: Optional[_LoopMessages] = None,
+    ):
+        conv_layer_id = self.config.conv_layer_id(self.layer_id, pass_idx)
+        with (
+            self.attn_sconv.state_layer_override(conv_layer_id),
+            self.mlp_sconv.state_layer_override(conv_layer_id),
+        ):
+            self._forward(state, positions, forward_batch, pass_idx, messages)
+
+    def _forward(self, state, positions, forward_batch, pass_idx, messages):
+        core_layer = self.layer_id - self.config.loop_core_layers.start
+        sources = self._sources(state, messages, core_layer)
+        attention = self.attn_sconv(
+            self.attn(sources, positions, forward_batch, pass_idx)
+        )
+        if messages is None:
+            mlp_input = state.mlp_input_normed(self.layer_id, attention, self.mlp_norm)
+        else:
+            mixed = messages.mix(
+                core_layer,
+                (state.mlp_input(self.layer_id, attention),),
+                self.controller_weights,
+                "mlp",
+            )
+            mlp_input = self.mlp_norm(mixed[0])
         if is_dp_attention_enabled():
             # Experts run on every DP group's tokens; sconv state is per request, so scatter back first.
             # Gathered padding rows are zero, so no pad mask (the local count would mask other groups).
@@ -727,6 +931,23 @@ class Inkling2TextModel(nn.Module):
             ]
         )
         self.attn_res = Inkling2AttnRes(config)
+        if config.loop_config is not None:
+            shape = (2 * len(config.loop_core_layers), config.hidden_size)
+            self.middle_cycle_cross_pass_queries = nn.Parameter(
+                torch.zeros(shape, dtype=torch.float32), requires_grad=False
+            )
+            self.middle_cycle_cross_pass_kv_queries = nn.Parameter(
+                torch.zeros(shape, dtype=torch.float32), requires_grad=False
+            )
+            for param in (
+                self.middle_cycle_cross_pass_queries,
+                self.middle_cycle_cross_pass_kv_queries,
+            ):
+                # A num_hidden_layers override that cuts the core keeps its first rows.
+                param.weight_loader = lambda p, loaded: p.data.copy_(
+                    loaded[: p.shape[0]]
+                )
+        self.loop_scaled_queries: Optional[torch.Tensor] = None
         self.norm = Inkling2RMSNorm(
             config.hidden_size,
             config.rms_norm_eps,
@@ -740,19 +961,78 @@ class Inkling2TextModel(nn.Module):
     def embed(self, input_ids):
         return self.embed_norm(self.embed_tokens(input_ids))
 
+    def prepare_loop(self) -> None:
+        """Stack the message controllers and scale the message queries after loading."""
+        if self.config.loop_config is None:
+            return
+        scaled = _scaled_loop_queries(
+            self.middle_cycle_cross_pass_queries.data,
+            self.middle_cycle_cross_pass_kv_queries.data,
+        )
+        if self.loop_scaled_queries is None:
+            self.loop_scaled_queries = scaled
+        else:
+            self.loop_scaled_queries.copy_(scaled)
+        for layer in self.layers:
+            layer.stack_controllers()
+
     def forward(self, input_ids, positions, forward_batch, input_embeds=None):
         hidden = self.embed(input_ids) if input_embeds is None else input_embeds
         state = _AttnResState(self.attn_res, hidden)
         captures = []
-        for i, layer in enumerate(self.layers):
-            if i in self.layers_to_capture:
-                captures.append(state.partial.to(torch.bfloat16))
-            layer(state, positions, forward_batch)
+        if self.config.loop_config is None:
+            for i, layer in enumerate(self.layers):
+                if i in self.layers_to_capture:
+                    captures.append(state.partial.to(torch.bfloat16))
+                layer(state, positions, forward_batch)
+        else:
+            state = self._run_loop(state, positions, forward_batch, captures)
         hidden = self.norm(state.output())
         if not self.layers_to_capture:
             return hidden
         captures.append(hidden)
         return hidden, captures
+
+
+    def _run_loop(self, state, positions, forward_batch, captures):
+        """Prelude once, the core num_passes times, then the coda once.
+
+        Every pass starts from the prelude's residual stream; later passes see the
+        previous pass only through messages read from the blocks it wrote.
+        """
+        core = self.config.loop_core_layers
+        num_passes = self.config.loop_config["num_passes"]
+
+        def capture(visit):
+            if visit in self.layers_to_capture:
+                captures.append(state.partial.to(torch.bfloat16))
+
+        for i, layer in enumerate(self.layers[: core.start]):
+            capture(i)
+            layer(state, positions, forward_batch)
+        prelude = (state.partial, list(state.blocks), list(state.block_inv_rms))
+        messages = None
+        for pass_idx in range(num_passes):
+            if pass_idx:
+                # The blocks this pass wrote after the prelude's, and its partial.
+                sources = (*state.blocks[len(prelude[1]) + 1 :], state.partial)
+                messages = _LoopMessages(sources, self.loop_scaled_queries)
+                state = _AttnResState(self.attn_res, *prelude)
+            first_visit = core.start + pass_idx * len(core)
+            for offset, layer in enumerate(self.layers[core.start : core.stop]):
+                capture(first_visit + offset)
+                layer(
+                    state,
+                    positions,
+                    forward_batch,
+                    pass_idx=pass_idx,
+                    messages=messages,
+                )
+        coda_first_visit = core.start + num_passes * len(core)
+        for offset, layer in enumerate(self.layers[core.stop :]):
+            capture(coda_first_visit + offset)
+            layer(state, positions, forward_batch)
+        return state
 
 
 class _NormalizedEmbedding(nn.Module):
@@ -1000,6 +1280,7 @@ class Inkling2ForConditionalGeneration(nn.Module):
             raise RuntimeError(
                 f"Inkling2 checkpoint is missing {len(missing)} tensors, e.g. {missing[:5]}"
             )
+        self.llm.prepare_loop()
         for module in self.modules():
             if isinstance(module, Inkling2Attention) and len(module.split_sizes) > len(
                 _QKVR_PROJECTIONS
@@ -1216,4 +1497,8 @@ def _copy_expert_slice(param: torch.Tensor, tensor: torch.Tensor) -> None:
     param.data.copy_(tensor.to(param.dtype))
 
 
-EntryClass = Inkling2ForConditionalGeneration
+class Inkling2LoopForConditionalGeneration(Inkling2ForConditionalGeneration):
+    """Name that looped checkpoints (Inkling-2-Mini) declare in config.json architectures."""
+
+
+EntryClass = [Inkling2ForConditionalGeneration, Inkling2LoopForConditionalGeneration]

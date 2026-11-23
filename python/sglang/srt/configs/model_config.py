@@ -568,6 +568,7 @@ class ModelConfig:
                 "Step3VLForConditionalGeneration",
                 "InklingForConditionalGeneration",
                 "Inkling2ForConditionalGeneration",
+                "Inkling2LoopForConditionalGeneration",
                 "MuseSparkForConditionalGeneration",
             ]
             if (
@@ -968,7 +969,8 @@ class ModelConfig:
             self.hf_config.architectures[0] = "InklingForConditionalGenerationMTP"
         if (
             is_draft_model
-            and self.hf_config.architectures[0] == "Inkling2ForConditionalGeneration"
+            and self.hf_config.architectures[0]
+            in ("Inkling2ForConditionalGeneration", "Inkling2LoopForConditionalGeneration")
         ):
             from sglang.tml.config import Inkling2MTPConfig
 
@@ -1123,6 +1125,7 @@ class ModelConfig:
             "InklingForConditionalGeneration",
             "InklingForConditionalGenerationMTP",
             "Inkling2ForConditionalGeneration",
+            "Inkling2LoopForConditionalGeneration",
             "Gemma4UnifiedForConditionalGeneration",
             "DiffusionGemmaForBlockDiffusion",
         ]
@@ -1446,7 +1449,10 @@ class ModelConfig:
                 self.hf_config, self.hidden_size, hc_mult
             )
         self.num_hidden_layers = self.hf_text_config.num_hidden_layers
-        self.num_attention_layers = self.num_hidden_layers
+        # Partially looped models cache one attention layer per layer visit.
+        self.num_attention_layers = getattr(
+            self.hf_text_config, "num_attention_layers", self.num_hidden_layers
+        )
         if "LongcatFlashForCausalLM" in self.hf_config.architectures:
             self.num_attention_layers = self.num_hidden_layers * 2
         if "IQuestLoopCoderForCausalLM" in self.hf_config.architectures:
@@ -2537,6 +2543,7 @@ def is_hybrid_swa_model(
         "InklingForConditionalGeneration",
         "InklingForConditionalGenerationMTP",
         "Inkling2ForConditionalGeneration",
+        "Inkling2LoopForConditionalGeneration",
         "UnlimitedOCRForCausalLM",
     }
     if any(arch in hybrid_swa_archs for arch in model_architectures):
@@ -2667,10 +2674,10 @@ def get_hybrid_layer_ids(
         # (1 = SWA, 0 = full) without needing to be added to the allowlist.
         hybrid_layer_pattern = hf_text_config.hybrid_layer_pattern
         swa_attention_layer_ids = [
-            i for i in range(num_hidden_layers) if hybrid_layer_pattern[i] == 1
+            i for i, pattern in enumerate(hybrid_layer_pattern) if pattern == 1
         ]
         full_attention_layer_ids = [
-            i for i in range(num_hidden_layers) if hybrid_layer_pattern[i] == 0
+            i for i, pattern in enumerate(hybrid_layer_pattern) if pattern == 0
         ]
     else:
         swa_attention_layer_ids = None
