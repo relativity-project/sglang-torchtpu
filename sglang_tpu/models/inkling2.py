@@ -59,6 +59,7 @@ from sglang.srt.utils import add_prefix
 from sglang.tml.config import Inkling2MMConfig, Inkling2ModelConfig
 from sglang_tpu.compilation.hybrid_linear_direct_compile import ConvStateModule
 from sglang_tpu.envs import envs
+from sglang_tpu.inkling2_l2_clip import l2_clip_tpu, supports_l2_clip
 from sglang_tpu.inkling2_attn_res import (
     attn_res_norm_tpu,
     attn_res_tpu,
@@ -122,10 +123,22 @@ class Inkling2RMSNorm(nn.Module):
 
 
 def _l2_clip(x, threshold, scale=None, tau=None):
-    """x * min(1, threshold / |scale * x|), then * tau per token. x: [T, H, D]."""
+    """x * min(1, threshold / |scale * x|), then * tau per token. x: [T, H, D],
+    scale [H * D]."""
+    tokens, heads, dim = x.shape
+    if supports_l2_clip(tokens):
+        out = l2_clip_tpu(
+            x.reshape(tokens, heads * dim),
+            group=dim,
+            threshold=threshold,
+            eps=_L2_CLIP_EPS,
+            scale=scale,
+            row_scale=tau,
+        )
+        return out.view(tokens, heads, dim)
     value = x.float()
     if scale is not None:
-        value = value * scale.float()
+        value = value * scale.float().view(heads, dim)
     # value * min(1, threshold / |value|_2) is sign(value) min(|value|, c |y|) for y = value / rms(value),
     # c = threshold / sqrt(D): one RMS norm and a few element-wise ops instead of a sum of squares, its root and
     # the clamp, one op each.
@@ -458,8 +471,10 @@ class _LoopMessages:
         )
         hidden = torch.bmm(normed, down_t).to(torch.bfloat16)
         gate = torch.tanh(torch.bmm(hidden, gain_t).float())
-        keep = 1.0 - torch.tanh(torch.bmm(hidden, forget_t).float())
-        return keep * dest + gate * messages
+        forget = torch.tanh(torch.bmm(hidden, forget_t).float())
+        # (1 - forget) * dest + gate * messages, without the subtraction from a constant: on
+        # Tenstorrent a scalar operand is one tile every core reads, a 12 us program here.
+        return dest + (gate * messages - forget * dest)
 
 
 # ----------------------------------------------------------------------------
@@ -649,15 +664,15 @@ class Inkling2Attention(nn.Module):
         self.q_l2_clip.scale = self._head_param(self.heads, self.head_dim)
         self.rel_l2_clip = nn.Module()
         self.rel_l2_clip.scale = self._head_param(self.heads, self.d_rel)
-        # FP32 copies of the clip scales, filled after loading.
+        # FP32 copies of the clip scales, flat [heads * dim], filled after loading.
         self.register_buffer(
             "q_clip_scale",
-            torch.zeros(self.heads, self.head_dim, dtype=torch.float32),
+            torch.zeros(self.heads * self.head_dim, dtype=torch.float32),
             persistent=False,
         )
         self.register_buffer(
             "rel_clip_scale",
-            torch.zeros(self.heads, self.d_rel, dtype=torch.float32),
+            torch.zeros(self.heads * self.d_rel, dtype=torch.float32),
             persistent=False,
         )
         self.v_norm_eps = (
@@ -711,8 +726,8 @@ class Inkling2Attention(nn.Module):
         self.loop_attn = nn.ModuleList(attention[1:])
 
     def prepare_derived(self) -> None:
-        self.q_clip_scale.copy_(self.q_l2_clip.scale.data.float())
-        self.rel_clip_scale.copy_(self.rel_l2_clip.scale.data.float())
+        self.q_clip_scale.copy_(self.q_l2_clip.scale.data.float().reshape(-1))
+        self.rel_clip_scale.copy_(self.rel_l2_clip.scale.data.float().reshape(-1))
 
     def _head_param(self, heads, dim):
         param = nn.Parameter(torch.empty(heads, dim), requires_grad=False)
