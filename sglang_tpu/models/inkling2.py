@@ -63,9 +63,11 @@ from sglang_tpu.inkling2_l2_clip import l2_clip_tpu, supports_l2_clip
 from sglang_tpu.inkling2_attn_res import (
     attn_res_norm_tpu,
     attn_res_tpu,
+    loop_mix_tpu,
     register_inkling2_attn_res_op,
     supports_attn_res,
     supports_attn_res_norm,
+    supports_loop_mix,
 )
 from sglang_tpu.mm_embed_tpu import embed_mm_inputs_tpu
 from sglang_tpu.mm_embedding import EmbeddingSpan, PaddedEmbedding
@@ -456,6 +458,12 @@ class _LoopMessages:
         query_rows [Q, W] are the messages' scaled queries, down_t [Q, 2W, rank],
         gain_t and forget_t [Q, rank, W] the controllers' transposed weights."""
         messages = self._messages(query_rows)
+        if supports_loop_mix(messages.shape[1], messages.shape[0]):
+            if all(d is destinations[0] for d in destinations):
+                dest = destinations[0].float()[None]
+            else:
+                dest = torch.stack([d.float() for d in destinations])
+            return loop_mix_tpu(dest, messages, down_t, gain_t, forget_t, eps=_CONTROLLER_EPS)
         if all(d is destinations[0] for d in destinations):
             # A local layer's one input stream for Q, K and V: broadcast, not copies.
             dest = destinations[0].float()[None]

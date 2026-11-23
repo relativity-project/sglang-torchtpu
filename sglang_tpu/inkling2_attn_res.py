@@ -213,3 +213,25 @@ def attn_res_tpu(
     plus addend) for query rows [Q, H] scaled by H ** -0.5: attn_res_norm_jax
     without the RMS norm. See supports_attn_res."""
     raise NotImplementedError("no fused attention residual kernel for the mixture alone")
+
+
+def supports_loop_mix(tokens: int, num_queries: int) -> bool:
+    """Whether loop_mix_tpu runs a loop-message controller of this size. Never
+    here; a backend with a fused decode kernel (libtt on Tenstorrent) replaces
+    this and loop_mix_tpu."""
+    return False
+
+
+def loop_mix_tpu(
+    dest: torch.Tensor,
+    messages: torch.Tensor,
+    down_t: torch.Tensor,
+    gain_t: torch.Tensor,
+    forget_t: torch.Tensor,
+    *,
+    eps: float,
+) -> torch.Tensor:
+    """[Q, T, H] fp32: each destination (dest [Q or 1, T, H] fp32) with its
+    message (messages [Q, T, H] fp32) mixed in by Inkling 2's loop controller,
+    as the model's _LoopMessages.mix computes it. See supports_loop_mix."""
+    raise NotImplementedError("no fused loop-message controller on this backend")
