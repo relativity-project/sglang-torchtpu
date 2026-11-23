@@ -124,12 +124,14 @@ def _l2_clip(x, threshold, scale=None, tau=None):
     value = x.float()
     if scale is not None:
         value = value * scale.float()
-    norm = torch.linalg.vector_norm(value, dim=-1, keepdim=True)
-    value = value * (threshold / (norm + _L2_CLIP_EPS)).clamp(max=1.0)
-    out = value.to(x.dtype)
+    # min(1, threshold / |value|) with the epsilon under the root, and tau on the
+    # [T, H, 1] factor: fewer ops than the norm, the division and a second pass over
+    # the whole tensor (one rounding to x.dtype instead of two).
+    sumsq = value.square().sum(dim=-1, keepdim=True)
+    factor = (threshold * torch.rsqrt(sumsq + _L2_CLIP_EPS**2)).clamp(max=1.0)
     if tau is not None:
-        out = (out.float() * tau[:, None, None]).to(x.dtype)
-    return out
+        factor = factor * tau[:, None, None]
+    return (value * factor).to(x.dtype)
 
 
 def _log_scaling_tau(positions, n_floor, alpha):
@@ -154,12 +156,13 @@ _STACKED_ATTN_RES_MAX_TOKENS = 512
 
 
 def _attend_stacked(stacked, inv, q, *, normalize_values):
-    """[Q, T, D] attention of query columns q [D, Q] (scaled) over sources stacked [n, T, D]
-    with inverse RMS inv [n, T], softmax over the sources."""
-    probs = torch.softmax((stacked @ q) * inv[..., None], dim=0)  # [n, T, Q]
+    """[T, Q, D] attention of query columns q [D, Q] (scaled) over sources stacked token-major
+    [T, n, D] with inverse RMS inv [T, n], softmax over the sources. Token-major, the weighted
+    sum is one matmul batched over tokens; source-major, it permuted the whole stack first."""
+    probs = torch.softmax((stacked @ q) * inv[..., None], dim=1)  # [T, n, Q]
     if normalize_values:
         probs = probs * inv[..., None]
-    return torch.einsum("ntq,ntd->qtd", probs, stacked)
+    return probs.transpose(1, 2) @ stacked
 
 
 def _query_columns(queries: torch.Tensor) -> torch.Tensor:
@@ -181,10 +184,10 @@ def _block_attn_res(
     last = partial.float() if addend is None else partial.float() + addend
     sources = [*blocks, last]
     if partial.shape[0] <= _STACKED_ATTN_RES_MAX_TOKENS:
-        stacked = torch.stack([s.float() for s in sources])
+        stacked = torch.stack([s.float() for s in sources], dim=1)
         inv = torch.rsqrt(stacked.square().mean(dim=-1) + _ATTN_RES_EPS)
         out = _attend_stacked(stacked, inv, q, normalize_values=normalize_values)
-        return tuple(out.unbind(0))
+        return tuple(out.unbind(1))
     inv = [*block_inv_rms, *(_inv_rms(s) for s in sources[len(block_inv_rms) :])]
     # [T, Q, n] logits: one small matmul per source.
     logits = torch.stack(
@@ -399,7 +402,7 @@ class _LoopMessages:
     """Messages of one finished pass: attention residuals over the blocks it wrote."""
 
     def __init__(self, sources: tuple[torch.Tensor, ...]):
-        self.stacked = torch.stack([s.float() for s in sources])
+        self.stacked = torch.stack([s.float() for s in sources], dim=1)
         self.inv_rms = torch.rsqrt(self.stacked.square().mean(dim=-1) + _ATTN_RES_EPS)
 
     def mix(self, destinations, query_cols, down_t, gain_t, forget_t) -> torch.Tensor:
@@ -409,7 +412,7 @@ class _LoopMessages:
         gain_t and forget_t [Q, rank, W] the controllers' transposed weights."""
         messages = _attend_stacked(
             self.stacked, self.inv_rms, query_cols, normalize_values=True
-        )
+        ).transpose(0, 1)
         if all(d is destinations[0] for d in destinations):
             # A local layer's one input stream for Q, K and V: broadcast, not copies.
             dest = destinations[0].float()[None]
