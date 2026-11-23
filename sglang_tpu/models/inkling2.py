@@ -139,6 +139,20 @@ def _inv_rms(x: torch.Tensor) -> torch.Tensor:
     return torch.rsqrt(x.float().square().mean(dim=-1) + _ATTN_RES_EPS)
 
 
+# Up to this many tokens, attention residuals stack their sources and take a few batched
+# ops: at decode sizes, the per-source ops below cost far more than the stack.
+_STACKED_ATTN_RES_MAX_TOKENS = 512
+
+
+def _attend_stacked(stacked, inv, q, *, normalize_values):
+    """[Q, T, D] attention of query columns q [D, Q] (scaled) over sources stacked [n, T, D]
+    with inverse RMS inv [n, T], softmax over the sources."""
+    probs = torch.softmax((stacked @ q) * inv[..., None], dim=0)  # [n, T, Q]
+    if normalize_values:
+        probs = probs * inv[..., None]
+    return torch.einsum("ntq,ntd->qtd", probs, stacked)
+
+
 def _block_attn_res(
     blocks, block_inv_rms, partial, queries, *, normalize_values, addend=None
 ):
@@ -152,8 +166,13 @@ def _block_attn_res(
         queries = queries.unsqueeze(0)
     last = partial.float() if addend is None else partial.float() + addend
     sources = [*blocks, last]
-    inv = [*block_inv_rms, *(_inv_rms(s) for s in sources[len(block_inv_rms) :])]
     q = queries.float().T * partial.shape[-1] ** -0.5
+    if partial.shape[0] <= _STACKED_ATTN_RES_MAX_TOKENS:
+        stacked = torch.stack([s.float() for s in sources])
+        inv = torch.rsqrt(stacked.square().mean(dim=-1) + _ATTN_RES_EPS)
+        out = _attend_stacked(stacked, inv, q, normalize_values=normalize_values)
+        return tuple(out.unbind(0))
+    inv = [*block_inv_rms, *(_inv_rms(s) for s in sources[len(block_inv_rms) :])]
     # [T, Q, n] logits: one small matmul per source.
     logits = torch.stack(
         [(s.float() @ q) * r[:, None] for s, r in zip(sources, inv)], dim=-1
@@ -344,22 +363,15 @@ class _LoopMessages:
     """Messages of one finished pass: attention residuals over the blocks it wrote."""
 
     def __init__(self, sources: tuple[torch.Tensor, ...], scaled_queries: torch.Tensor):
-        self.sources = [s.float() for s in sources]
-        self.inv_rms = [_inv_rms(s) for s in self.sources]
+        self.stacked = torch.stack([s.float() for s in sources])
+        self.inv_rms = torch.rsqrt(self.stacked.square().mean(dim=-1) + _ATTN_RES_EPS)
         self.scaled_queries = scaled_queries
 
     def _messages(self, queries: torch.Tensor) -> torch.Tensor:
         """[Q, T, W] normalized-value attention over the sources for queries [Q, W]."""
-        q = queries.float().T
-        logits = torch.stack(
-            [(s @ q) * r[:, None] for s, r in zip(self.sources, self.inv_rms)], dim=-1
+        return _attend_stacked(
+            self.stacked, self.inv_rms, queries.float().T, normalize_values=True
         )
-        probs = torch.softmax(logits, dim=-1)
-        out = None
-        for i, (s, r) in enumerate(zip(self.sources, self.inv_rms)):
-            term = probs[:, :, i, None] * (s * r[:, None])[:, None, :]
-            out = term if out is None else out + term
-        return out.transpose(0, 1)
 
     def mix(self, layer: int, destinations, weights, side: str) -> torch.Tensor:
         """[len(destinations), T, W] fp32: each destination with its message mixed in."""

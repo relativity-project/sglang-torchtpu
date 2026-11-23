@@ -405,7 +405,17 @@ class TpuInklingSconvBackend(TpuGDNAttnBackend):
         # [seqs, K, dim], oldest first; the new token is the last tap.
         window = torch.cat((old, x.float()[:, None]), dim=1)
         if dyn is None:
-            w = weight.reshape(dim, kernel_size).float().T[None]
+            # The residual (the new token's tap + 1) and the scale folded into the
+            # weights, which depend only on parameters, so they are computed once.
+            w = weight.reshape(dim, kernel_size).float().T
+            scale = (kernel_size + int(use_residual)) ** -0.5
+            if use_residual:
+                w = torch.cat((w[:-1], w[-1:] + 1.0))
+            acc = (window * (w * scale)[None]).sum(1)
+            self._write_decode_state(
+                state, slots, window[:, 1:].reshape(num_seqs, hist * dim)
+            )
+            return acc.to(x.dtype)
         else:
             # Lag-major (lag 0 = current token) -> window order.
             head_dim = dim // dyn.shape[1]
