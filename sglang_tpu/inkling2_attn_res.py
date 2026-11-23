@@ -230,8 +230,12 @@ def loop_mix_tpu(
     forget_t: torch.Tensor,
     *,
     eps: float,
-) -> torch.Tensor:
+    norm_weight: torch.Tensor | None = None,
+    eps_norm: float | None = None,
+):
     """[Q, T, H] fp32: each destination (dest [Q or 1, T, H] fp32) with its
     message (messages [Q, T, H] fp32) mixed in by Inkling 2's loop controller,
-    as the model's _LoopMessages.mix computes it. See supports_loop_mix."""
+    as the model's _LoopMessages.mix computes it. With norm_weight [Q, H], instead
+    Q tensors [T, H] bf16: each output's RMS norm (eps_norm) times its weight
+    row, the next sub-layer's input. See supports_loop_mix."""
     raise NotImplementedError("no fused loop-message controller on this backend")

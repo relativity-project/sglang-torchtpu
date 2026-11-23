@@ -453,8 +453,13 @@ class _LoopMessages:
             self._normed, self._normed, query_rows, normalize_values=True
         ).transpose(0, 1)
 
-    def mix(self, destinations, query_rows, down_t, gain_t, forget_t) -> torch.Tensor:
-        """[len(destinations), T, W] fp32: each destination with its message mixed in.
+    def mix(
+        self, destinations, query_rows, down_t, gain_t, forget_t, norm_weight=None, eps_norm=None
+    ):
+        """(mixed, normed): mixed is [len(destinations), T, W] fp32, each destination
+        with its message mixed in; or, with norm_weight [Q, W] and a fused kernel
+        (normed True), a tuple of each one's next sub-layer input
+        bf16(rms(mixed[q], eps_norm) * norm_weight[q]).
 
         query_rows [Q, W] are the messages' scaled queries, down_t [Q, 2W, rank],
         gain_t and forget_t [Q, rank, W] the controllers' transposed weights."""
@@ -464,7 +469,17 @@ class _LoopMessages:
                 dest = destinations[0].float()[None]
             else:
                 dest = torch.stack([d.float() for d in destinations])
-            return loop_mix_tpu(dest, messages, down_t, gain_t, forget_t, eps=_CONTROLLER_EPS)
+            out = loop_mix_tpu(
+                dest,
+                messages,
+                down_t,
+                gain_t,
+                forget_t,
+                eps=_CONTROLLER_EPS,
+                norm_weight=norm_weight,
+                eps_norm=eps_norm,
+            )
+            return (tuple(out), True) if norm_weight is not None else (out, False)
         if all(d is destinations[0] for d in destinations):
             # A local layer's one input stream for Q, K and V: broadcast, not copies.
             dest = destinations[0].float()[None]
@@ -483,7 +498,7 @@ class _LoopMessages:
         forget = torch.tanh(torch.bmm(hidden, forget_t).float())
         # (1 - forget) * dest + gate * messages, without the subtraction from a constant: on
         # Tenstorrent a scalar operand is one tile every core reads, a 12 us program here.
-        return dest + (gate * messages - forget * dest)
+        return dest + (gate * messages - forget * dest), False
 
 
 # ----------------------------------------------------------------------------
@@ -1025,6 +1040,20 @@ class Inkling2DecoderLayer(nn.Module):
             if layer_id in config.loop_core_layers
             else None
         )
+        # The input norms' weights as rows, for a fused controller kernel that
+        # applies them (filled after loading); not with pre-affine norms.
+        self.fused_input_norms = self.controllers is not None and not pre
+        if self.fused_input_norms:
+            self.register_buffer(
+                "attn_input_norm_weight",
+                torch.zeros(3, config.hidden_size, dtype=torch.float32),
+                persistent=False,
+            )
+            self.register_buffer(
+                "mlp_input_norm_weight",
+                torch.zeros(1, config.hidden_size, dtype=torch.float32),
+                persistent=False,
+            )
         # Per side (attention's Q, K and V; the MLP's), filled after loading: the
         # message query rows and the controllers' transposed weights. Buffers,
         # so that the compiled forward takes them as inputs.
@@ -1041,6 +1070,17 @@ class Inkling2DecoderLayer(nn.Module):
                     self.register_buffer(
                         f"{side}_{name}", torch.zeros(shape, dtype=dtype), persistent=False
                     )
+
+    def prepare_derived(self) -> None:
+        if not self.fused_input_norms:
+            return
+        norms = (
+            (self.attn_norm,) * 3
+            if self.is_local
+            else (self.q_input_norm, self.k_input_norm, self.v_input_norm)
+        )
+        self.attn_input_norm_weight.copy_(torch.stack([n.weight.data.float() for n in norms]))
+        self.mlp_input_norm_weight.copy_(self.mlp_norm.weight.data.float()[None])
 
     def message_weights(self, side: str) -> tuple[torch.Tensor, ...]:
         return tuple(
@@ -1081,10 +1121,15 @@ class Inkling2DecoderLayer(nn.Module):
         # Later passes mix a separate message into each of the Q, K and V inputs,
         # so a local layer's single input stream splits into three.
         streams = state.attention_input(self.layer_id)
-        mixed = messages.mix(
-            streams * 3 if self.is_local else streams, *self.message_weights("attn")
-        )
         norms = norms * 3 if self.is_local else norms
+        mixed, normed = messages.mix(
+            streams * 3 if self.is_local else streams,
+            *self.message_weights("attn"),
+            norm_weight=self.attn_input_norm_weight if self.fused_input_norms else None,
+            eps_norm=norms[0].eps,
+        )
+        if normed:
+            return AttentionSources(*mixed)
         return AttentionSources(*(n(x) for n, x in zip(norms, mixed.unbind(0))))
 
     def forward(
@@ -1110,10 +1155,13 @@ class Inkling2DecoderLayer(nn.Module):
         if messages is None:
             mlp_input = state.mlp_input_normed(self.layer_id, attention, self.mlp_norm)
         else:
-            mixed = messages.mix(
-                (state.mlp_input(self.layer_id, attention),), *self.message_weights("mlp")
+            mixed, normed = messages.mix(
+                (state.mlp_input(self.layer_id, attention),),
+                *self.message_weights("mlp"),
+                norm_weight=self.mlp_input_norm_weight if self.fused_input_norms else None,
+                eps_norm=self.mlp_norm.eps,
             )
-            mlp_input = self.mlp_norm(mixed[0])
+            mlp_input = mixed[0] if normed else self.mlp_norm(mixed[0])
         if is_dp_attention_enabled():
             # Experts run on every DP group's tokens; sconv state is per request, so scatter back first.
             # Gathered padding rows are zero, so no pad mask (the local count would mask other groups).
