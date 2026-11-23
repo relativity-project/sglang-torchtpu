@@ -192,3 +192,24 @@ def attn_res_norm_tpu(
     op = register_inkling2_attn_res_op()
     slots = list(sources) + [None] * (MAX_SOURCES - len(sources))
     return op(*slots, addend, queries, norm_weights, normalize, eps_res, eps_norm)
+
+
+def supports_attn_res(tokens: int, num_sources: int) -> bool:
+    """Whether attn_res_tpu runs a call of this size. Never here: the XLA form
+    stays for the mixture alone. A backend with a fused decode kernel (libtt on
+    Tenstorrent) replaces this and attn_res_tpu."""
+    return False
+
+
+def attn_res_tpu(
+    sources: list[torch.Tensor],
+    addend: Optional[torch.Tensor],
+    query_rows: torch.Tensor,
+    *,
+    normalize: bool,
+    eps_res: float,
+) -> torch.Tensor:
+    """[Q, T, H] fp32 attention residual mixtures of sources [T, H] (the last one
+    plus addend) for query rows [Q, H] scaled by H ** -0.5: attn_res_norm_jax
+    without the RMS norm. See supports_attn_res."""
+    raise NotImplementedError("no fused attention residual kernel for the mixture alone")

@@ -61,7 +61,9 @@ from sglang_tpu.compilation.hybrid_linear_direct_compile import ConvStateModule
 from sglang_tpu.envs import envs
 from sglang_tpu.inkling2_attn_res import (
     attn_res_norm_tpu,
+    attn_res_tpu,
     register_inkling2_attn_res_op,
+    supports_attn_res,
     supports_attn_res_norm,
 )
 from sglang_tpu.mm_embed_tpu import embed_mm_inputs_tpu
@@ -159,20 +161,20 @@ _STACKED_ATTN_RES_MAX_TOKENS = 512
 
 
 def _attend_stacked(stacked, normed, q, *, normalize_values):
-    """[T, Q, D] attention of query columns q [D, Q] (scaled) over sources stacked token-major
+    """[T, Q, D] attention of query rows q [Q, D] (scaled) over sources stacked token-major
     [T, n, D], whose RMS-normalized copy ``normed`` gives the logits (and the values with
     normalize_values), softmax over the sources. Token-major, the weighted sum is one matmul
     batched over tokens; one RMS norm of the stack replaces a mean over its rows (a core per
     tile row) and two scalings by the inverse RMS."""
-    probs = torch.softmax(normed @ q, dim=1)  # [T, n, Q]
+    probs = torch.softmax(normed @ q.T, dim=1)  # [T, n, Q]
     return probs.transpose(1, 2) @ (normed if normalize_values else stacked)
 
 
-def _query_columns(queries: torch.Tensor) -> torch.Tensor:
-    """[D, Q] FP32 attention-residual query columns, scaled by D**-0.5, of queries [D] or [Q, D]."""
+def _query_rows(queries: torch.Tensor) -> torch.Tensor:
+    """[Q, D] FP32 attention-residual query rows, scaled by D**-0.5, of queries [D] or [Q, D]."""
     if queries.ndim == 1:
         queries = queries.unsqueeze(0)
-    return queries.float().T * queries.shape[-1] ** -0.5
+    return queries.float() * queries.shape[-1] ** -0.5
 
 
 def _block_attn_res(
@@ -184,6 +186,11 @@ def _block_attn_res(
     the rest are computed). Sources are read in place: stacking them into one fp32 tensor per
     call cost several full passes over every block.
     """
+    if supports_attn_res(partial.shape[0], len(blocks) + 1):
+        out = attn_res_tpu(
+            [*blocks, partial], addend, q, normalize=normalize_values, eps_res=_ATTN_RES_EPS
+        )
+        return tuple(out.unbind(0))
     last = partial.float() if addend is None else partial.float() + addend
     sources = [*blocks, last]
     if partial.shape[0] <= _STACKED_ATTN_RES_MAX_TOKENS:
@@ -194,7 +201,7 @@ def _block_attn_res(
     inv = [*block_inv_rms, *(_inv_rms(s) for s in sources[len(block_inv_rms) :])]
     # [T, Q, n] logits: one small matmul per source.
     logits = torch.stack(
-        [(s.float() @ q) * r[:, None] for s, r in zip(sources, inv)], dim=-1
+        [(s.float() @ q.T) * r[:, None] for s, r in zip(sources, inv)], dim=-1
     )
     probs = torch.softmax(logits, dim=-1)
     out = None
@@ -226,19 +233,19 @@ class Inkling2AttnRes(nn.Module):
             [nn.Parameter(torch.zeros(h), requires_grad=False) for _ in range(n)]
         )
         self.output_query = nn.Parameter(torch.zeros(h), requires_grad=False)
-        # Their scaled [D, Q] columns, filled after loading.
+        # Their scaled [Q, D] rows, filled after loading.
         for i in range(1, n):
             self.register_buffer(
-                f"attn_cols_{i}",
-                torch.zeros(h, 1 if i in self.local_layer_ids else 3, dtype=torch.float32),
+                f"attn_rows_{i}",
+                torch.zeros(1 if i in self.local_layer_ids else 3, h, dtype=torch.float32),
                 persistent=False,
             )
         for i in range(n):
             self.register_buffer(
-                f"mlp_cols_{i}", torch.zeros(h, 1, dtype=torch.float32), persistent=False
+                f"mlp_rows_{i}", torch.zeros(1, h, dtype=torch.float32), persistent=False
             )
         self.register_buffer(
-            "output_cols", torch.zeros(h, 1, dtype=torch.float32), persistent=False
+            "output_rows", torch.zeros(1, h, dtype=torch.float32), persistent=False
         )
         # The kernel implements the RMSNorm without a pre-affine scale.
         self.use_pallas = (
@@ -253,10 +260,10 @@ class Inkling2AttnRes(nn.Module):
 
     def prepare_derived(self) -> None:
         for i, q in enumerate(self.attn_queries, start=1):
-            getattr(self, f"attn_cols_{i}").copy_(_query_columns(q.data))
+            getattr(self, f"attn_rows_{i}").copy_(_query_rows(q.data))
         for i, q in enumerate(self.mlp_queries):
-            getattr(self, f"mlp_cols_{i}").copy_(_query_columns(q.data))
-        self.output_cols.copy_(_query_columns(self.output_query.data))
+            getattr(self, f"mlp_rows_{i}").copy_(_query_rows(q.data))
+        self.output_rows.copy_(_query_rows(self.output_query.data))
 
 
 class _AttnResState:
@@ -294,21 +301,27 @@ class _AttnResState:
             count = 1 if layer_idx in self.attn_res.local_layer_ids else 3
             return (value,) * count
         return self._mix(
-            self.blocks, self.partial, getattr(self.attn_res, f"attn_cols_{layer_idx}")
+            self.blocks, self.partial, getattr(self.attn_res, f"attn_rows_{layer_idx}")
         )
 
-    def _mix_normed(self, sources, addend, query, norms):
-        """Normed bf16 sub-layer inputs from the Pallas kernel, or None when it does not apply."""
+    def _mix_normed(self, sources, addend, query_rows, norms):
+        """Normed bf16 sub-layer inputs from the Pallas kernel, or None when it does not apply.
+
+        query_rows are the scaled [Q, D] rows; the norms' FP32 weights are filled after
+        loading, so neither costs a step any ops."""
         if not self.attn_res.use_pallas or not supports_attn_res_norm(
             self.partial.shape[0], len(sources)
         ):
             return None
-        queries = query.float().reshape(len(norms), -1) * self.partial.shape[-1] ** -0.5
-        weights = torch.stack([norm.weight.float() for norm in norms])
+        weights = (
+            norms[0].weight_f32[None]
+            if len(norms) == 1
+            else torch.stack([norm.weight_f32 for norm in norms])
+        )
         out = attn_res_norm_tpu(
             sources,
             addend,
-            queries,
+            query_rows,
             weights,
             normalize=self.attn_res.normalize_values,
             eps_res=_ATTN_RES_EPS,
@@ -318,7 +331,7 @@ class _AttnResState:
 
     def attention_input_normed(self, layer_idx: int, norms) -> tuple:
         if self.blocks:
-            query = self.attn_res.attn_queries[layer_idx - 1]
+            query = getattr(self.attn_res, f"attn_rows_{layer_idx}")
             out = self._mix_normed([*self.blocks, self.partial], None, query, norms)
             if out is not None:
                 return out
@@ -329,7 +342,7 @@ class _AttnResState:
     def mlp_input_normed(
         self, layer_idx: int, attn_output: torch.Tensor, norm
     ) -> torch.Tensor:
-        query = self.attn_res.mlp_queries[layer_idx]
+        query = getattr(self.attn_res, f"mlp_rows_{layer_idx}")
         if self.attn_res.is_block_boundary(layer_idx):
             out = self._mix_normed(
                 [*self.blocks, self.partial, attn_output], None, query, (norm,)
@@ -343,7 +356,7 @@ class _AttnResState:
         return norm(self.mlp_input(layer_idx, attn_output))
 
     def mlp_input(self, layer_idx: int, attn_output: torch.Tensor) -> torch.Tensor:
-        query = getattr(self.attn_res, f"mlp_cols_{layer_idx}")
+        query = getattr(self.attn_res, f"mlp_rows_{layer_idx}")
         if self.attn_res.is_block_boundary(layer_idx):
             return self._mix([*self.blocks, self.partial], attn_output, query)[0]
         return self._mix(self.blocks, self.partial, query, addend=attn_output.float())[
@@ -365,7 +378,7 @@ class _AttnResState:
             ).to(self.partial.dtype)
 
     def output(self) -> torch.Tensor:
-        return self._mix(self.blocks, self.partial, self.attn_res.output_cols)[0]
+        return self._mix(self.blocks, self.partial, self.attn_res.output_rows)[0]
 
 
 # ----------------------------------------------------------------------------
@@ -405,17 +418,31 @@ class _LoopMessages:
     """Messages of one finished pass: attention residuals over the blocks it wrote."""
 
     def __init__(self, sources: tuple[torch.Tensor, ...]):
-        # The sources RMS-normalized: the messages' logits and values.
-        self.normed = _rms(torch.stack([s.float() for s in sources], dim=1), _ATTN_RES_EPS)
+        self.sources = sources
+        self._normed = None
 
-    def mix(self, destinations, query_cols, down_t, gain_t, forget_t) -> torch.Tensor:
+    def _messages(self, query_rows) -> torch.Tensor:
+        """[Q, T, W] fp32 attention of the scaled query rows over the sources, normalized."""
+        tokens = self.sources[0].shape[0]
+        if supports_attn_res(tokens, len(self.sources)):
+            return attn_res_tpu(
+                list(self.sources), None, query_rows, normalize=True, eps_res=_ATTN_RES_EPS
+            )
+        if self._normed is None:
+            # The sources RMS-normalized, once per pass: the logits and values.
+            self._normed = _rms(
+                torch.stack([s.float() for s in self.sources], dim=1), _ATTN_RES_EPS
+            )
+        return _attend_stacked(
+            self._normed, self._normed, query_rows, normalize_values=True
+        ).transpose(0, 1)
+
+    def mix(self, destinations, query_rows, down_t, gain_t, forget_t) -> torch.Tensor:
         """[len(destinations), T, W] fp32: each destination with its message mixed in.
 
-        query_cols [W, Q] are the messages' scaled queries, down_t [Q, 2W, rank],
+        query_rows [Q, W] are the messages' scaled queries, down_t [Q, 2W, rank],
         gain_t and forget_t [Q, rank, W] the controllers' transposed weights."""
-        messages = _attend_stacked(
-            self.normed, self.normed, query_cols, normalize_values=True
-        ).transpose(0, 1)
+        messages = self._messages(query_rows)
         if all(d is destinations[0] for d in destinations):
             # A local layer's one input stream for Q, K and V: broadcast, not copies.
             dest = destinations[0].float()[None]
@@ -928,14 +955,14 @@ class Inkling2DecoderLayer(nn.Module):
             else None
         )
         # Per side (attention's Q, K and V; the MLP's), filled after loading: the
-        # message query columns and the controllers' transposed weights. Buffers,
+        # message query rows and the controllers' transposed weights. Buffers,
         # so that the compiled forward takes them as inputs.
         if self.controllers is not None:
             width, rank = config.hidden_size, config.loop_config["gate_rank"]
             for side, rows in _SIDE_ROWS.items():
                 count = rows.stop - rows.start
                 for name, shape, dtype in (
-                    ("query_cols", (width, count), torch.float32),
+                    ("query_rows", (count, width), torch.float32),
                     ("down_t", (count, 2 * width, rank), torch.bfloat16),
                     ("gain_t", (count, rank, width), torch.bfloat16),
                     ("forget_t", (count, rank, width), torch.bfloat16),
@@ -947,7 +974,7 @@ class Inkling2DecoderLayer(nn.Module):
     def message_weights(self, side: str) -> tuple[torch.Tensor, ...]:
         return tuple(
             getattr(self, f"{side}_{name}")
-            for name in ("query_cols", "down_t", "gain_t", "forget_t")
+            for name in ("query_rows", "down_t", "gain_t", "forget_t")
         )
 
     def prepare_controllers(self, scaled_queries: torch.Tensor) -> None:
@@ -963,7 +990,7 @@ class Inkling2DecoderLayer(nn.Module):
                 )
                 for name in ("down", "gain", "forget")
             }
-            getattr(self, f"{side}_query_cols").copy_(scaled_queries[rows].T)
+            getattr(self, f"{side}_query_rows").copy_(scaled_queries[rows])
             for name in ("down", "gain", "forget"):
                 getattr(self, f"{side}_{name}_t").copy_(weights[name].transpose(1, 2))
 
