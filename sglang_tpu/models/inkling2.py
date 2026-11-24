@@ -912,12 +912,6 @@ class Inkling2MoE(nn.Module):
         self.selection_bias = nn.Parameter(
             torch.zeros(self.num_experts, dtype=torch.float32), requires_grad=False
         )
-        # The router weight in FP32, filled after loading.
-        self.register_buffer(
-            "gate_weight_f32",
-            torch.zeros(self.num_experts, config.hidden_size, dtype=torch.float32),
-            persistent=False,
-        )
         # A buffer (graph input) keeps the rank out of the traced graph.
         self.register_buffer(
             "_route_rank",
@@ -938,11 +932,13 @@ class Inkling2MoE(nn.Module):
             gemm1_clamp_limit=config.mlp_up_softcap,
         )
 
-    def prepare_derived(self) -> None:
-        self.gate_weight_f32.copy_(self.gate.weight.data.float())
+    def _logits(self, x: torch.Tensor) -> torch.Tensor:
+        # FP32 router logits of the BF16 weight: the casts are exact, and a
+        # compiler can read both operands as they are.
+        return torch.nn.functional.linear(x.float(), self.gate.weight.float())
 
     def _route(self, x: torch.Tensor) -> StandardTopKOutput:
-        logits = torch.nn.functional.linear(x.float(), self.gate_weight_f32)
+        logits = self._logits(x)
         scores = torch.sigmoid(logits)
         _, topk_ids = torch.topk(scores + self.selection_bias, self.top_k, dim=-1)
         # One-hot select, not gather: TPU runs the row gather as a slow serial loop.
@@ -977,7 +973,7 @@ class Inkling2MoE(nn.Module):
         self, x: torch.Tensor, num_token_non_padded: Optional[torch.Tensor]
     ) -> torch.Tensor:
         if supports_route(x.shape[0], self.num_experts, self.top_k):
-            logits = torch.nn.functional.linear(x.float(), self.gate_weight_f32)
+            logits = self._logits(x)
             weights, ids = route_tpu(
                 logits, self.selection_bias, self.top_k, self.route_scale, num_token_non_padded
             )
