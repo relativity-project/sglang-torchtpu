@@ -143,9 +143,9 @@ class VisionAttentionMetadata:
     seq_lens: torch.Tensor
     max_seqlen: int
 
-    # Cumulative sequence ends for Ascend FIA; excludes the leading zero.
+    # Cumulative sequence ends for SDPA and Ascend FIA, excluding the leading zero.
     # Read-only by convention; prepared once per vision forward on the CPU
-    # so per-block NPU->CPU copies of the same metadata can be skipped.
+    # so per-block device-to-host copies of the same metadata can be skipped.
     actual_seq_lengths_cpu: Optional[list[int]] = None
 
     # flashinfer_cudnn specific (optional)
@@ -379,7 +379,11 @@ class VisionSdpaAttention(nn.Module):
         return self._generate_mask_cache(s, flatten_batch, cu_seqlens_tuple)
 
     def _maskless_seq_lens(
-        self, s: int, bsz: int, cu_seqlens: Optional[torch.Tensor]
+        self,
+        s: int,
+        bsz: int,
+        cu_seqlens: Optional[torch.Tensor],
+        forward_metadata: Optional[VisionAttentionMetadata] = None,
     ) -> Optional[List[int]]:
         """Per-sequence lengths when the patch mask would be all-True or block-diagonal,
         so one unmasked SDPA per sequence is equivalent; None when the mask is needed.
@@ -391,7 +395,14 @@ class VisionSdpaAttention(nn.Module):
             or self.num_kv_heads != self.num_heads
         ):
             return None
-        cu = cu_seqlens.tolist()
+        if (
+            forward_metadata is not None
+            and forward_metadata.cu_seqlens is cu_seqlens
+            and forward_metadata.actual_seq_lengths_cpu is not None
+        ):
+            cu = [0, *forward_metadata.actual_seq_lengths_cpu]
+        else:
+            cu = cu_seqlens.tolist()
         if cu[0] != 0 or cu[-1] != s or (len(cu) > 2 and not self.flatten_batch):
             return None
         seq_lens = [end - start for start, end in zip(cu[:-1], cu[1:]) if end > start]
@@ -434,6 +445,7 @@ class VisionSdpaAttention(nn.Module):
         bsz: int,
         cu_seqlens: Optional[torch.Tensor] = None,
         attention_mask: Optional[torch.Tensor] = None,
+        forward_metadata: Optional[VisionAttentionMetadata] = None,
         **kwargs,
     ) -> torch.Tensor:
         r"""
@@ -451,15 +463,19 @@ class VisionSdpaAttention(nn.Module):
 
         # A mask, even an all-True one, keeps SDPA off its flash kernels.
         if attention_mask is None:
-            seq_lens = self._maskless_seq_lens(s=s, bsz=bsz, cu_seqlens=cu_seqlens)
-            if seq_lens is not None:
-                return self._sdpa_per_sequence(q=q, k=k, v=v, seq_lens=seq_lens)
-
-        # [b, 1, s, s]
-        if attention_mask is None:
-            attention_mask = self.generate_patch_attention_mask(
-                s, cu_seqlens, flatten_batch=self.flatten_batch
+            seq_lens = self._maskless_seq_lens(
+                s=s, bsz=bsz, cu_seqlens=cu_seqlens, forward_metadata=forward_metadata
             )
+            if seq_lens is None:
+                attention_mask = self.generate_patch_attention_mask(
+                    s, cu_seqlens, flatten_batch=self.flatten_batch
+                )
+            elif self.dropout or any(length != seq_lens[0] for length in seq_lens):
+                return self._sdpa_per_sequence(q=q, k=k, v=v, seq_lens=seq_lens)
+            else:
+                # Equal-sized frames/windows form a dense batch with no
+                # cross-frame attention. A single image also avoids split/cat.
+                bsz, s = len(seq_lens), seq_lens[0]
 
         if attention_mask is None:
             if self.softmax_in_single_precision:

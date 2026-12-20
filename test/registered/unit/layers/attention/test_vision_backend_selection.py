@@ -351,6 +351,43 @@ def test_per_sequence_sdpa_matches_masked(flatten_batch, cu):
 
 
 @pytest.mark.parametrize(
+    ("cu", "calls"),
+    [
+        ([0, 12], 1),
+        ([0, 4, 8, 12], 1),
+        ([0, 4, 4, 8], 1),
+        ([0, 4, 12], 2),
+    ],
+)
+def test_sdpa_reuses_host_boundaries_and_batches_equal_frames(monkeypatch, cu, calls):
+    backend = vision.VisionSdpaAttention(
+        head_dim=SDPA_HEAD_DIM,
+        num_heads=SDPA_NUM_HEADS,
+        num_kv_heads=SDPA_NUM_HEADS,
+        flatten_batch=True,
+        softmax_scale=0.27,
+    )
+    cu_cpu = torch.tensor(cu, dtype=torch.int32)
+    q, k, v = _sdpa_qkv(cu[-1])
+    expected = _masked_forward(backend, q, k, v, cu_cpu)
+    # Meta tensors raise on any attempt to read the device boundaries.
+    metadata = vision.prepare_vision_attention_metadata(
+        cu_cpu,
+        device=torch.device("meta"),
+        max_seqlen=int(cu_cpu.diff().max()),
+        actual_seq_lengths_cpu=cu[1:],
+    )
+    sdpa = Mock(wraps=F.scaled_dot_product_attention)
+    monkeypatch.setattr(F, "scaled_dot_product_attention", sdpa)
+    actual = backend(
+        q, k, v, bsz=1, cu_seqlens=metadata.cu_seqlens, forward_metadata=metadata
+    )
+
+    torch.testing.assert_close(actual, expected)
+    assert sdpa.call_count == calls
+
+
+@pytest.mark.parametrize(
     ("flatten_batch", "cu", "s"),
     [
         (True, [0, 6, 10], 12),  # cu_seqlens does not cover the padded tail
