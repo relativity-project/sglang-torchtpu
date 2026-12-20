@@ -2615,6 +2615,13 @@ class Qwen3VLDecoderTpuCompilePolicy(DecoderTpuCompilePolicy):
             input_variant="host_placement",
         )
 
+    def _decode_serving_variants(self) -> tuple[str, ...]:
+        # In-graph embedding uses "text_only" (input_ids + mrope positions).
+        # Otherwise warm the embed and positional token-ID conventions.
+        if self._decode_uses_input_ids():
+            return ("text_only",)
+        return ("text_only", "text_ids")
+
     def _precompile_decode(self) -> list[PendingCall]:
         if not self._uses_input_embeds(self.owner):
             return super()._precompile_decode()
@@ -2622,16 +2629,7 @@ class Qwen3VLDecoderTpuCompilePolicy(DecoderTpuCompilePolicy):
         assert self.b_bucketer is not None
 
         bs_buckets = list(self.b_bucketer.buckets)
-        # (bs, variant, logits_output_mode): warm the embeds convention VL
-        # requests use and the positional one text-only serving actually
-        # takes (mirrors the base policy).
-        # In-graph embedding uses "text_only" (input_ids + mrope positions);
-        # "text_ids" would warm unused 1-D positions.
-        variants = (
-            ("text_only",)
-            if self._decode_uses_input_ids()
-            else ("text_only", "text_ids")
-        )
+        variants = self._decode_serving_variants()
         compile_items = [
             (bs, variant, logits_output_mode)
             for bs in bs_buckets
@@ -2768,6 +2766,23 @@ class Qwen3VLDecoderTpuCompilePolicy(DecoderTpuCompilePolicy):
 # Kimi-K3's multimodal wrapper compiles its language model with the Qwen3-VL
 # policy unchanged.
 KimiK3VLDecoderTpuCompilePolicy = Qwen3VLDecoderTpuCompilePolicy
+
+
+class MuseGlimmerDecoderTpuCompilePolicy(Qwen3VLDecoderTpuCompilePolicy):
+    """Glimmer's conditional wrapper embeds every step, including text and decode."""
+
+    spmd_safe = False
+
+    def _decode_uses_input_ids(self) -> bool:
+        return False
+
+    def _decode_serving_variants(self) -> tuple[str, ...]:
+        return ("text_only",)
+
+    def _extend_serving_variants(self) -> tuple[str, ...]:
+        # Conditional generation always calls the decoder with input_embeds.
+        # The standalone causal LM uses the base policy's plain ID variant.
+        return self._extend_input_variants()
 
 
 class BailingVLDecoderTpuCompilePolicy(Qwen3VLDecoderTpuCompilePolicy):

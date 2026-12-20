@@ -19,6 +19,7 @@ from sglang_tpu.compilation import core_compile_annotations
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
 QWEN3_VL_MOE = "sglang.srt.models.qwen3_vl_moe"
+MUSE_GLIMMER = "sglang.srt.models.muse_glimmer"
 GLM5_NEXT = "sglang.srt.models.glm5_next"
 
 
@@ -30,6 +31,10 @@ class FakeGlm5NextVisionTpuCompilePolicy(CompilePolicy):
     pass
 
 
+class FakeMuseGlimmerDecoderTpuCompilePolicy(CompilePolicy):
+    pass
+
+
 class OtherPolicy(CompilePolicy):
     pass
 
@@ -38,6 +43,7 @@ def _fake_policy_module():
     # The real policy module imports TorchTPU; the annotator only needs the name.
     module = types.ModuleType("sglang_tpu.compilation.decoder_compile_policy")
     module.Qwen3VLDecoderTpuCompilePolicy = FakeQwen3VLDecoderTpuCompilePolicy
+    module.MuseGlimmerDecoderTpuCompilePolicy = FakeMuseGlimmerDecoderTpuCompilePolicy
     glm_vit_module = types.ModuleType(
         "sglang_tpu.graph_runner.glm5_next_vit_tpu_compile_runner"
     )
@@ -58,6 +64,7 @@ class TestCoreCompileAnnotations(CustomTestCase):
     def setUpClass(cls):
         super().setUpClass()
         cls.qwen3_vl_moe = importlib.import_module(QWEN3_VL_MOE)
+        cls.muse = importlib.import_module(MUSE_GLIMMER)
         cls.glm5_next = importlib.import_module(GLM5_NEXT)
 
     def setUp(self):
@@ -68,17 +75,18 @@ class TestCoreCompileAnnotations(CustomTestCase):
             self.qwen3_vl_moe.Qwen3MoeModel,
             self.glm5_next.Glm5NextVisionModel,
             self.glm5_next.Glm5NextModel,
+            self.muse.MuseGlimmerModel,
+            self.muse.MuseGlimmerVisionModel,
+            self.muse.MuseGlimmerForConditionalGeneration,
         ):
             self.assertNotIn(_COMPILE_POLICY_ATTR, vars(cls))
             self.addCleanup(_drop_policy, cls)
         modules_patch = patch.dict(sys.modules, _fake_policy_module())
         modules_patch.start()
         self.addCleanup(modules_patch.stop)
-        # Only the Qwen3-VL and GLM-5.x-Next boundaries are under test: hide the
-        # other listed model modules an earlier test may have loaded (restored
-        # with sys.modules).
+        # Hide unrelated model modules an earlier test may have loaded.
         for boundary in core_compile_annotations.CORE_COMPILE_BOUNDARIES:
-            if boundary.module not in (QWEN3_VL_MOE, GLM5_NEXT):
+            if boundary.module not in (QWEN3_VL_MOE, GLM5_NEXT, MUSE_GLIMMER):
                 sys.modules.pop(boundary.module, None)
 
     def test_qwen3_vl_moe_decoder_gets_the_vl_decoder_policy(self):
@@ -102,6 +110,18 @@ class TestCoreCompileAnnotations(CustomTestCase):
         # Glm5NextModel stays unannotated at class level so --language-model-only
         # keeps TpuGraphRunner's whole-model fallback.
         self.assertIsNone(get_torch_compile_policy(self.glm5_next.Glm5NextModel))
+
+    def test_muse_glimmer_only_compiles_the_inner_decoder(self):
+        core_compile_annotations.annotate_core_compile_boundaries()
+
+        self.assertIs(
+            get_torch_compile_policy(self.muse.MuseGlimmerModel),
+            FakeMuseGlimmerDecoderTpuCompilePolicy,
+        )
+        self.assertIsNone(get_torch_compile_policy(self.muse.MuseGlimmerVisionModel))
+        self.assertIsNone(
+            get_torch_compile_policy(self.muse.MuseGlimmerForConditionalGeneration)
+        )
 
     def test_unloaded_model_module_is_not_imported(self):
         with patch.dict(sys.modules):

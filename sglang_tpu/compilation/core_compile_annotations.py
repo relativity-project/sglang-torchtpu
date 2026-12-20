@@ -35,6 +35,14 @@ def _qwen3_vl_decoder_policy() -> type[CompilePolicy]:
     return Qwen3VLDecoderTpuCompilePolicy
 
 
+def _muse_glimmer_decoder_policy() -> type[CompilePolicy]:
+    from sglang_tpu.compilation.decoder_compile_policy import (
+        MuseGlimmerDecoderTpuCompilePolicy,
+    )
+
+    return MuseGlimmerDecoderTpuCompilePolicy
+
+
 def _bailing_vl_decoder_policy() -> type[CompilePolicy]:
     from sglang_tpu.compilation.decoder_compile_policy import (
         BailingVLDecoderTpuCompilePolicy,
@@ -68,6 +76,13 @@ def _glm5_next_vision_policy() -> type[CompilePolicy]:
 
 
 CORE_COMPILE_BOUNDARIES: tuple[_CoreCompileBoundary, ...] = (
+    # Keep variable-size image/video processing and placement outside the
+    # token buckets. Both Glimmer wrappers share this inner text decoder.
+    _CoreCompileBoundary(
+        module="sglang.srt.models.muse_glimmer",
+        class_name="MuseGlimmerModel",
+        policy=_muse_glimmer_decoder_policy,
+    ),
     # The Qwen3-VL MoE decoder (Qwen3-VL-30B-A3B, 235B-A22B). qwen3_vl annotates
     # only the dense Qwen3LLMModel and the vision tower, and the vision tower's
     # annotation alone suppresses TpuGraphRunner's whole-model fallback. Without

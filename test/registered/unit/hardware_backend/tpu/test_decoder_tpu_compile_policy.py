@@ -69,6 +69,7 @@ from sglang_tpu.compilation.compiled_forward_shim import (
 )
 from sglang_tpu.compilation.decoder_compile_policy import (
     DecoderTpuCompilePolicy,
+    MuseGlimmerDecoderTpuCompilePolicy,
     Qwen3VLDecoderTpuCompilePolicy,
     _materialize_out,
     _unpad_decoder_outputs,
@@ -1201,6 +1202,24 @@ class TestInstallExtendCap(_PolicyTestCase):
         self.assertEqual(compile_mock.call_count, 1)
         self.assertIs(model.forward, policy.compiled_forward_shim)
         self.assertIs(policy.compiled_forward_shim.fn, compiled_model)
+
+
+class TestMuseGlimmerDecoderPolicy(_PolicyTestCase):
+    def test_conditional_wrapper_only_warms_embedding_calls(self):
+        runner = _model_runner()
+        runner.model.get_image_feature = MagicMock()
+        decoder = SimpleNamespace(get_input_embeddings=MagicMock())
+        policy = MuseGlimmerDecoderTpuCompilePolicy(model_runner=runner, owner=decoder)
+        self.assertFalse(policy._decode_uses_input_ids())
+        self.assertEqual(policy._decode_serving_variants(), ("text_only",))
+        self.assertEqual(policy._extend_serving_variants(), ("text_only",))
+
+    def test_standalone_causal_lm_keeps_plain_token_ids(self):
+        runner = _model_runner()
+        decoder = SimpleNamespace(get_input_embeddings=MagicMock())
+        policy = MuseGlimmerDecoderTpuCompilePolicy(model_runner=runner, owner=decoder)
+        self.assertFalse(policy._uses_input_embeds(decoder))
+        self.assertEqual(policy._extend_serving_variants(), ("plain",))
 
 
 class TestQwen3VLDecoderPolicy(_PolicyTestCase):
