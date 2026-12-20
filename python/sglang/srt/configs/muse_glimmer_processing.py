@@ -474,6 +474,17 @@ class MuseGlimmerProcessor(ProcessorMixin):
         )
         self.video_processor = video_processor or MuseGlimmerVideoProcessor()
 
+        # The 1.5 checkpoints (compressed video) use image delimiters. Without
+        # them, a still following a clip can be read as one more video frame.
+        self.image_start_token_id = self.image_end_token_id = None
+        if self.video_processor.video_compression_ratio > 1:
+            self.image_start_token_id = tokenizer.convert_tokens_to_ids(
+                "<|image_start|>"
+            )
+            self.image_end_token_id = tokenizer.convert_tokens_to_ids("<|image_end|>")
+            if None in (self.image_start_token_id, self.image_end_token_id):
+                raise ValueError("Glimmer 1.5 requires image start and end tokens")
+
         super().__init__(
             image_processor=image_processor,
             tokenizer=tokenizer,
@@ -510,7 +521,10 @@ class MuseGlimmerProcessor(ProcessorMixin):
         num_image_tokens = (
             image_inputs["image_grid_thw"][image_idx].prod() // merge_length
         )
-        return self.image_token * num_image_tokens
+        patches = self.image_token * num_image_tokens
+        if self.image_start_token_id is None:
+            return patches
+        return f"<|image_start|>{patches}<|image_end|>"
 
     def _get_num_multimodal_tokens(self, image_sizes=None, **kwargs):
         """Placeholder counts per image, without running the image processor."""

@@ -112,8 +112,14 @@ class MuseGlimmerMultimodalProcessor(SGLangBaseProcessor):
         for tok in prompt_ids:
             if tok == self.image_token_id:
                 n_toks = image_token_counts[img_idx]
+                # Offsets cover only patch tokens. The delimiters use ordinary
+                # token embeddings, including when the image follows a video.
+                if processor.image_start_token_id is not None:
+                    input_ids.append(processor.image_start_token_id)
                 start = len(input_ids)
                 input_ids.extend([self.image_token_id] * n_toks)
+                if processor.image_end_token_id is not None:
+                    input_ids.append(processor.image_end_token_id)
                 item = image_items[img_idx]
                 item.offsets = [(start, start + n_toks - 1)]
                 mm_items.append(item)

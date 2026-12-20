@@ -12,6 +12,7 @@ from PIL import Image
 from sglang.srt.configs.muse_glimmer import MuseGlimmerConfig, MuseGlimmerVisionConfig
 from sglang.srt.configs.muse_glimmer_processing import (
     MuseGlimmerImageProcessor,
+    MuseGlimmerProcessor,
     MuseGlimmerVideoProcessor,
 )
 from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8LinearMethod
@@ -250,6 +251,30 @@ def test_predecoded_odd_frame_padding_and_normalization():
     torch.testing.assert_close(patches[1, :, 0], patches[1, :, 1])
 
 
+@pytest.mark.parametrize("ratio", [1, 4, 16])
+def test_image_delimiters_are_outside_the_patch_run(ratio):
+    from tokenizers import Tokenizer, models
+    from transformers import PreTrainedTokenizerFast
+
+    vocab = {"<|patch|>": 0, "<|image_start|>": 1, "<|image_end|>": 2}
+    tokenizer = PreTrainedTokenizerFast(
+        tokenizer_object=Tokenizer(models.WordLevel(vocab=vocab)),
+        additional_special_tokens=list(vocab),
+    )
+    processor = MuseGlimmerProcessor(
+        tokenizer=tokenizer,
+        image_processor=MuseGlimmerImageProcessor(),
+        video_processor=MuseGlimmerVideoProcessor(video_compression_ratio=ratio),
+    )
+    result = processor.replace_image_token(
+        {"image_grid_thw": torch.tensor([[1, 4, 8]])}, 0
+    )
+    expected = [0] * 8
+    if ratio > 1:
+        expected = [1, *expected, 2]
+    assert tokenizer.encode(result, add_special_tokens=False) == expected
+
+
 class _Tokenizer:
     def encode(self, text, add_special_tokens):
         assert not add_special_tokens
@@ -267,6 +292,8 @@ def _media():
     handler.merge_size, handler.video_compression_ratio = 2, 4
     processor = SimpleNamespace(
         tokenizer=_Tokenizer(),
+        image_start_token_id=12,
+        image_end_token_id=13,
         video_processor=MuseGlimmerVideoProcessor(),
         image_processor=MuseGlimmerImageProcessor(),
     )
@@ -284,13 +311,16 @@ def test_worker_expands_mixed_media_in_prompt_order():
         output = asyncio.run(pool.run(handler._preprocess_video_and_build_output, data))
     finally:
         pool.shutdown()
-    assert output.input_ids == [7, 3, 10, 2, 2, 5, 11, 2, 2, 4, 8] + [1] * 8 + [9]
+    assert output.input_ids == [7, 3, 10, 2, 2, 5, 11, 2, 2, 4, 8, 12] + [1] * 8 + [
+        13,
+        9,
+    ]
     video, image = output.mm_items
     assert video.modality == Modality.VIDEO
     assert video.offsets == [(3, 4), (7, 8)]
     assert video.video_grid_thw.tolist() == [[2, 4, 8]]
     assert image.modality == Modality.IMAGE
-    assert image.offsets == [(11, 18)]
+    assert image.offsets == [(12, 19)]
     torch.testing.assert_close(video.feature[:32], image.feature.bfloat16())
 
 
