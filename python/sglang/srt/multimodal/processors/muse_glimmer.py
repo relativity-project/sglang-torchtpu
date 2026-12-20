@@ -54,10 +54,34 @@ class MuseGlimmerMultimodalProcessor(SGLangBaseProcessor):
             video_token_id=self.video_token_id,
         ).build(_processor)
 
-    def _preprocess_video_and_build_output(self, base_output):
-        tokenizer = self._processor.tokenizer
-        video_processor = self._processor.video_processor
-        image_processor = self._processor.image_processor
+    def _preprocess_video_and_build_output(self, base_output, *, processor):
+        tokenizer = processor.tokenizer
+        video_processor = processor.video_processor
+        image_processor = processor.image_processor
+        if None in (
+            self.video_token_id,
+            self.vid_start_token_id,
+            self.vid_end_token_id,
+            self.vid_frame_separator_token_id,
+        ):
+            raise ValueError(
+                "Glimmer video inputs require a tokenizer with video special tokens"
+            )
+
+        prompt_ids = base_output.input_ids
+        if prompt_ids is None:
+            prompt_ids = tokenizer.encode(
+                base_output.input_text, add_special_tokens=False
+            )
+        elif isinstance(prompt_ids, torch.Tensor):
+            prompt_ids = prompt_ids.tolist()
+
+        if prompt_ids.count(self.image_token_id) != len(
+            base_output.images or []
+        ) or prompt_ids.count(self.video_token_id) != len(base_output.videos):
+            raise ValueError(
+                "Glimmer media placeholders do not match the supplied images and videos"
+            )
 
         image_items: list[MultimodalDataItem] = []
         image_token_counts: list[int] = []
@@ -80,39 +104,13 @@ class MuseGlimmerMultimodalProcessor(SGLangBaseProcessor):
                 image_token_counts.append(n_patches // merge_length)
                 offset += n_patches
 
-        video_items: list[MultimodalDataItem] = []
-        video_meta: list[tuple[int, int, list[float]]] = []
+        videos = iter(base_output.videos)
         video_merge_length = merge_length * self.video_compression_ratio
-        for video in base_output.videos:
-            pixel_values_videos, video_grid_thw, group_timestamps = (
-                video_processor.preprocess_video(
-                    video,
-                    video_compression_ratio=self.video_compression_ratio,
-                )
-            )
-            num_groups = int(video_grid_thw[0, 0].item())
-            tokens_per_group = int(video_grid_thw[0, 1:].prod().item()) // video_merge_length
-            video_items.append(
-                MultimodalDataItem(
-                    modality=Modality.VIDEO,
-                    feature=pixel_values_videos,
-                    model_specific_data={"video_grid_thw": video_grid_thw},
-                )
-            )
-            video_meta.append((num_groups, tokens_per_group, group_timestamps))
-
-        prompt_ids = base_output.input_ids
-        if prompt_ids is None:
-            prompt_ids = tokenizer.encode(base_output.input_text, add_special_tokens=False)
-        elif isinstance(prompt_ids, torch.Tensor):
-            prompt_ids = prompt_ids.tolist()
-
         input_ids: list[int] = []
         mm_items: list[MultimodalDataItem] = []
         img_idx = 0
-        vid_idx = 0
         for tok in prompt_ids:
-            if tok == self.image_token_id and img_idx < len(image_items):
+            if tok == self.image_token_id:
                 n_toks = image_token_counts[img_idx]
                 start = len(input_ids)
                 input_ids.extend([self.image_token_id] * n_toks)
@@ -120,13 +118,19 @@ class MuseGlimmerMultimodalProcessor(SGLangBaseProcessor):
                 item.offsets = [(start, start + n_toks - 1)]
                 mm_items.append(item)
                 img_idx += 1
-            elif tok == self.video_token_id and vid_idx < len(video_items):
-                num_groups, tokens_per_group, group_ts = video_meta[vid_idx]
+            elif tok == self.video_token_id:
+                pixels, grid, timestamps = video_processor.preprocess_video(
+                    next(videos), video_compression_ratio=self.video_compression_ratio
+                )
+                num_groups, height, width = grid[0].tolist()
+                tokens_per_group = height * width // video_merge_length
                 group_offsets: list[tuple[int, int]] = []
                 input_ids.append(self.vid_start_token_id)
-                for g in range(num_groups):
-                    ts_text = f"Time: {float(group_ts[g]):.1f}s"
-                    input_ids.extend(tokenizer.encode(ts_text, add_special_tokens=False))
+                for g, timestamp in enumerate(timestamps):
+                    ts_text = f"Time: {timestamp:.1f}s"
+                    input_ids.extend(
+                        tokenizer.encode(ts_text, add_special_tokens=False)
+                    )
                     start = len(input_ids)
                     input_ids.extend([self.video_token_id] * tokens_per_group)
                     group_offsets.append((start, start + tokens_per_group - 1))
@@ -135,18 +139,16 @@ class MuseGlimmerMultimodalProcessor(SGLangBaseProcessor):
                         if g < num_groups - 1
                         else self.vid_end_token_id
                     )
-                item = video_items[vid_idx]
-                item.offsets = group_offsets
-                mm_items.append(item)
-                vid_idx += 1
+                mm_items.append(
+                    MultimodalDataItem(
+                        modality=Modality.VIDEO,
+                        feature=pixels,
+                        model_specific_data={"video_grid_thw": grid},
+                        offsets=group_offsets,
+                    )
+                )
             else:
                 input_ids.append(tok)
-
-        if img_idx != len(image_items) or vid_idx != len(video_items):
-            raise ValueError(
-                "MuseGlimmer prompt media placeholders do not match provided media: "
-                f"images {img_idx}/{len(image_items)}, videos {vid_idx}/{len(video_items)}."
-            )
 
         return MultimodalProcessorOutput(
             input_ids=input_ids,
@@ -167,12 +169,13 @@ class MuseGlimmerMultimodalProcessor(SGLangBaseProcessor):
         if video_data is not None and not isinstance(video_data, list):
             video_data = [video_data]
 
+        base_output = await self.load_mm_data(
+            prompt=input_text,
+            image_data=image_data,
+            video_data=video_data,
+            multimodal_tokens=self.mm_tokens,
+        )
         if not video_data:
-            base_output = await self.load_mm_data(
-                prompt=input_text,
-                image_data=image_data,
-                multimodal_tokens=self.mm_tokens,
-            )
             mm_items, input_ids, _ = await self.process_and_combine_mm_data_async(
                 base_output, self.mm_tokens
             )
@@ -182,14 +185,10 @@ class MuseGlimmerMultimodalProcessor(SGLangBaseProcessor):
                 im_token_id=self.image_token_id,
             )
 
-        base_output = await self.load_mm_data(
-            prompt=input_text,
-            image_data=image_data,
-            video_data=video_data,
-            multimodal_tokens=self.mm_tokens,
-        )
         if self.mm_processor_executor is None:
-            return self._preprocess_video_and_build_output(base_output)
+            return self._preprocess_video_and_build_output(
+                base_output, processor=self._processor
+            )
         return await self.mm_processor_executor.run(
             self._preprocess_video_and_build_output, base_output
         )

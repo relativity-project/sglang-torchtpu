@@ -244,7 +244,10 @@ class MuseGlimmerVideoProcessor:
         pool_factor = (
             math.isqrt(video_compression_ratio) if video_compression_ratio >= 1 else 0
         )
-        if video_compression_ratio < 1 or pool_factor * pool_factor != video_compression_ratio:
+        if (
+            video_compression_ratio < 1
+            or pool_factor * pool_factor != video_compression_ratio
+        ):
             raise ValueError(
                 "`video_compression_ratio` must be a positive perfect square "
                 f"(e.g. 1, 4, 16), got {video_compression_ratio}."
@@ -283,7 +286,9 @@ class MuseGlimmerVideoProcessor:
         n = int(total_frames * sampling_fps / src_fps)
         n = min(max(pt, n), max_frames, total_frames)
         n = max(pt, (n // pt) * pt)
-        indices = torch.linspace(0, total_frames - 1, n, dtype=torch.float64).long().tolist()
+        indices = (
+            torch.linspace(0, total_frames - 1, n, dtype=torch.float64).long().tolist()
+        )
         timestamps = [float(i) / src_fps for i in indices]
         return indices, timestamps
 
@@ -350,17 +355,27 @@ class MuseGlimmerVideoProcessor:
 
             pil_frames = []
             for start_idx in range(0, len(indices), chunk_frames):
-                chunk = video.get_frames_at(indices[start_idx : start_idx + chunk_frames])
+                chunk = video.get_frames_at(
+                    indices[start_idx : start_idx + chunk_frames]
+                )
                 if isinstance(chunk, torch.Tensor):
                     chunk = chunk.cpu().numpy()
                 for f in chunk:
-                    img = PILImage.fromarray(f.astype(np.uint8, copy=False)).convert("RGB")
+                    img = PILImage.fromarray(f.astype(np.uint8, copy=False)).convert(
+                        "RGB"
+                    )
                     if already_resized:
-                        img = img.resize((resized_w, resized_h), PILImage.Resampling.LANCZOS)
+                        img = img.resize(
+                            (resized_w, resized_h), PILImage.Resampling.LANCZOS
+                        )
                     pil_frames.append(img)
         elif isinstance(video, (np.ndarray, torch.Tensor)):
             arr = video.cpu().numpy() if isinstance(video, torch.Tensor) else video
-            if arr.ndim == 4 and arr.shape[1] in (1, 3, 4) and arr.shape[-1] not in (1, 3, 4):
+            if (
+                arr.ndim == 4
+                and arr.shape[1] in (1, 3, 4)
+                and arr.shape[-1] not in (1, 3, 4)
+            ):
                 arr = np.transpose(arr, (0, 2, 3, 1))
             pil_frames = [
                 PILImage.fromarray(f.astype(np.uint8, copy=False)).convert("RGB")
@@ -408,7 +423,9 @@ class MuseGlimmerVideoProcessor:
             resized_h, resized_w = height, width
 
         # Convert to [T, C, H, W], rescale, normalize, and round to bf16 parity.
-        frames_np = np.stack([np.asarray(f, dtype=np.uint8) for f in pil_frames], axis=0)
+        frames_np = np.stack(
+            [np.asarray(f, dtype=np.uint8) for f in pil_frames], axis=0
+        )
         tensor = torch.from_numpy(frames_np).permute(0, 3, 1, 2).to(torch.float32)
         if self.do_rescale:
             if math.isclose(self.rescale_factor, 1.0 / 255.0, rel_tol=1e-7):

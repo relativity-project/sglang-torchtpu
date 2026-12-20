@@ -42,6 +42,7 @@ from sglang.srt.layers.linear import (
 )
 from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
+from sglang.srt.layers.quantization.utils import is_layer_skipped
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.rotary_embedding import get_rope
 from sglang.srt.layers.utils.common import add_prefix
@@ -192,8 +193,15 @@ class MuseGlimmerAttention(nn.Module):
         self.use_qk_norm = config.use_qk_norm
         self.use_output_gate = config.use_attn_output_gate
 
-        # Split q/k/v; one module holds one quant format.
-        self.unfused_qkv = quant_config is not None
+        # When online FP8 skips attention, QKV stays dense. Keep the fused
+        # loader so it can replicate the two KV heads across four or more ranks.
+        dense_attention = (
+            quant_config is not None
+            and quant_config.get_name() == "fp8"
+            and not quant_config.is_checkpoint_fp8_serialized
+            and is_layer_skipped(prefix, quant_config.ignored_layers)
+        )
+        self.unfused_qkv = quant_config is not None and not dense_attention
         if self.unfused_qkv:
             if self.total_num_kv_heads < tp_size:
                 raise ValueError(
@@ -647,7 +655,9 @@ class MuseGlimmerVisionModel(nn.Module):
         self.config = config
         self.merge_size = config.merge_size
         self.patch_size = config.patch_size
-        self.video_compression_ratio = int(getattr(config, "video_compression_ratio", 1))
+        self.video_compression_ratio = int(
+            getattr(config, "video_compression_ratio", 1)
+        )
         self.video_pool_factor = math.isqrt(self.video_compression_ratio)
         # Square position grid; the window is the full extent of that grid.
         self.window_size = config.pos_emb_height * config.patch_size
@@ -683,84 +693,47 @@ class MuseGlimmerVisionModel(nn.Module):
         return self.ln_pre.weight.device
 
     def pixel_shuffle(
-        self, hidden_states: torch.Tensor, grid_thw: torch.Tensor
+        self, hidden_states: torch.Tensor, grid_thw: torch.Tensor, pool_factor: int = 1
     ) -> torch.Tensor:
-        """Fold each ``merge_size x merge_size`` patch block into one wider token."""
-        factor = self.merge_size
+        """Pool each video group independently, then fold patches into channels."""
+        merge = self.merge_size
         dim = hidden_states.shape[-1]
         outputs = []
         offset = 0
-
         for t, h, w in grid_thw.tolist():
-            t, h, w = int(t), int(h), int(w)
-            num_tokens = t * h * w
-            chunk = hidden_states[offset : offset + num_tokens]
-            offset += num_tokens
-
-            num_out_per_frame = (h // factor) * (w // factor)
-            block_perm = torch.arange(h * w, device=hidden_states.device)
-            block_perm = (
-                block_perm.view(h // factor, factor, w // factor, factor)
-                .permute(0, 2, 1, 3)
-                .reshape(-1)
-            )
-            if t > 1:
-                frame_offsets = (
-                    torch.arange(t, device=hidden_states.device) * h * w
-                ).view(t, 1)
-                block_perm = (block_perm.unsqueeze(0) + frame_offsets).reshape(-1)
-
-            merged = chunk[block_perm].view(t * num_out_per_frame, factor * factor, dim)
+            stride = pool_factor * merge
+            if h % stride or w % stride:
+                raise ValueError(f"Patch grid ({h}, {w}) must be divisible by {stride}")
+            n = t * h * w
+            chunk = hidden_states[offset : offset + n]
+            offset += n
+            if pool_factor > 1:
+                h, w = h // pool_factor, w // pool_factor
+                chunk = (
+                    chunk.reshape(t, h, pool_factor, w, pool_factor, dim)
+                    .float()
+                    .mean(dim=(2, 4))
+                    .to(hidden_states.dtype)
+                )
+            # The adapter expects channels first inside each merged block,
+            # followed by row and column within the block.
             merged = (
-                merged.permute(0, 2, 1)
-                .contiguous()
-                .view(t * num_out_per_frame, dim * factor * factor)
+                chunk.reshape(t, h // merge, merge, w // merge, merge, dim)
+                .permute(0, 1, 3, 5, 2, 4)
+                .reshape(-1, dim * merge**2)
             )
             outputs.append(merged)
+        return outputs[0] if len(outputs) == 1 else torch.cat(outputs, dim=0)
 
-        return torch.cat(outputs, dim=0)
-
-    def _pool_video_features(
-        self, hidden_states: torch.Tensor, grid_thw: torch.Tensor, pool_factor: int
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Average contiguous ``pool_factor x pool_factor`` blocks before pixel shuffle."""
-        dim = hidden_states.shape[-1]
-        pooled_chunks = []
-        offset = 0
-        for frames, height, width in grid_thw.tolist():
-            frames, height, width = int(frames), int(height), int(width)
-            if height % pool_factor != 0 or width % pool_factor != 0:
-                raise ValueError(
-                    f"Video patch grid ({height}, {width}) must be divisible by "
-                    f"pool_factor={pool_factor}."
-                )
-            n = frames * height * width
-            chunk = hidden_states[offset : offset + n]
-            chunk = (
-                chunk.view(
-                    frames,
-                    height // pool_factor,
-                    pool_factor,
-                    width // pool_factor,
-                    pool_factor,
-                    dim,
-                )
-                .float()
-                .mean(dim=(2, 4))
-                .to(hidden_states.dtype)
-                .reshape(-1, dim)
-            )
-            pooled_chunks.append(chunk)
-            offset += n
-        pooled_grid_thw = torch.stack(
-            [
-                grid_thw[:, 0],
-                grid_thw[:, 1] // pool_factor,
-                grid_thw[:, 2] // pool_factor,
-            ],
-            dim=-1,
+    def _attention_metadata(self, lengths: torch.Tensor) -> VisionAttentionMetadata:
+        # Grid-derived boundaries are still on the CPU. Keep the cumulative
+        # ends for SDPA before transferring the tensor for device backends.
+        return prepare_vision_attention_metadata(
+            lengths,
+            device=self.device,
+            max_seqlen=int(lengths.diff().max()),
+            actual_seq_lengths_cpu=lengths[1:].tolist(),
         )
-        return torch.cat(pooled_chunks, dim=0), pooled_grid_thw
 
     def _forward_chunk(
         self, pixel_values: torch.Tensor, grid_thw: torch.Tensor, pool_factor: int = 1
@@ -769,62 +742,57 @@ class MuseGlimmerVisionModel(nn.Module):
         hidden_states = self.patch_embedder(pixel_values, grid_thw)
         hidden_states = self.ln_pre(hidden_states)
 
-        cu_seqlens = get_vision_cu_seqlens(grid_thw).to(self.device)
-        window_index, cu_window_seqlens = get_vision_window_index(
-            grid_thw,
-            spatial_merge_size=1,
-            window_size=self.window_size,
-            patch_size=self.patch_size,
-        )
-        window_index = window_index.to(self.device)
-        cu_window_seqlens = cu_window_seqlens.to(self.device)
-
         # The reference offsets patch coordinates by 1 and orders them (w, h).
-        position_ids = get_vision_position_ids(grid_thw, spatial_merge_size=1)
-        position_ids = (position_ids.flip(-1) + 1).to(self.device)
-
-        hidden_states = hidden_states[window_index]
-        cos, sin = self.rotary_emb(position_ids[window_index])
-        position_embeddings = (
-            cos.to(self.dtype),
-            sin.to(self.dtype),
+        position_ids = (
+            get_vision_position_ids(grid_thw, spatial_merge_size=1).flip(-1) + 1
         )
+        full = self._attention_metadata(get_vision_cu_seqlens(grid_thw))
+        # A frame that fits in one window already has the required patch
+        # order and boundaries. Avoid two device gathers and a second upload.
+        inverse_index = None
+        window = full
+        if (grid_thw[:, 1:] > self.window_size // self.patch_size).any():
+            window_index, cu_window_seqlens = get_vision_window_index(
+                grid_thw,
+                spatial_merge_size=1,
+                window_size=self.window_size,
+                patch_size=self.patch_size,
+            )
+            window = self._attention_metadata(cu_window_seqlens)
+            inverse_index = permute_inv(window_index).to(self.device)
+            position_ids = position_ids[window_index]
+            hidden_states = hidden_states[window_index.to(self.device)]
+
+        # Expand half-width RoPE tables once instead of in every attention layer.
+        cos, sin = self.rotary_emb(position_ids.to(self.device))
+        cos, sin = cos.to(self.dtype), sin.to(self.dtype)
+        position_embeddings = (torch.cat([cos, cos], -1), torch.cat([sin, sin], -1))
 
         metadata_by_type = {
-            "full_attention": prepare_vision_attention_metadata(
-                cu_seqlens, device=self.device
-            ),
-            "window_attention": prepare_vision_attention_metadata(
-                cu_window_seqlens, device=self.device
-            ),
-        }
-        cu_seqlens_by_type = {
-            "full_attention": cu_seqlens,
-            "window_attention": cu_window_seqlens,
+            "full_attention": full,
+            "window_attention": window,
         }
 
         hidden_states = hidden_states.unsqueeze(0)
         for i, layer in enumerate(self.layers):
-            attention_type = self.attention_types[i]
+            metadata = metadata_by_type[self.attention_types[i]]
             hidden_states = layer(
                 hidden_states,
-                cu_seqlens=cu_seqlens_by_type[attention_type],
+                cu_seqlens=metadata.cu_seqlens,
                 position_embeddings=position_embeddings,
-                forward_metadata=metadata_by_type[attention_type],
+                forward_metadata=metadata,
             )
         hidden_states = hidden_states.squeeze(0)
 
-        hidden_states = hidden_states[permute_inv(window_index)]
+        if inverse_index is not None:
+            hidden_states = hidden_states[inverse_index]
         hidden_states = self.ln_post(hidden_states)
-        if pool_factor > 1:
-            hidden_states, grid_thw = self._pool_video_features(
-                hidden_states, grid_thw, pool_factor
-            )
-        return self.pixel_shuffle(hidden_states, grid_thw)
+        return self.pixel_shuffle(hidden_states, grid_thw, pool_factor)
 
     def forward(
         self, pixel_values: torch.Tensor, grid_thw: torch.Tensor, pool_factor: int = 1
     ) -> torch.Tensor:
+        # One full 4096-token image before the 2x2 merge.
         max_patches_per_chunk = 16384
         total_patches = int(pixel_values.shape[0])
         if total_patches <= max_patches_per_chunk:
@@ -945,7 +913,12 @@ class MuseGlimmerForCausalLM(nn.Module):
         forward_batch: ForwardBatch,
         input_embeds: Optional[torch.Tensor] = None,
     ):
-        hidden_states = self.model(input_ids, positions, forward_batch, input_embeds)
+        if input_embeds is None:
+            hidden_states = self.model(input_ids, positions, forward_batch)
+        else:
+            hidden_states = self.model(
+                input_ids, positions, forward_batch, input_embeds=input_embeds
+            )
 
         aux_hidden_states = None
         if self.capture_aux_hidden_states:
@@ -1086,26 +1059,26 @@ class MuseGlimmerForConditionalGeneration(MuseGlimmerForCausalLM):
         return pad_mm_tokens(input_ids, mm_inputs)
 
     def get_image_feature(self, items: List[MultimodalDataItem]) -> torch.Tensor:
-        pixel_values = torch.cat([item.feature for item in items], dim=0)
-        image_grid_thw = torch.cat([item.image_grid_thw for item in items], dim=0).cpu()
-        assert pixel_values.dim() == 2, pixel_values.dim()
-        assert image_grid_thw.dim() == 2, image_grid_thw.dim()
-
-        features = self.vision_tower(pixel_values, image_grid_thw)
-        features = self.vision_adapter(features)
-        features, _ = self.vision_projection(features)
-        return self.perception_emb_norm(features)
+        return self._get_vision_feature(items, video=False)
 
     def get_video_feature(self, items: List[MultimodalDataItem]) -> torch.Tensor:
-        pixel_values = torch.cat([item.feature for item in items], dim=0)
-        video_grid_thw = torch.cat([item.video_grid_thw for item in items], dim=0).cpu()
-        assert pixel_values.dim() == 2, pixel_values.dim()
-        assert video_grid_thw.dim() == 2, video_grid_thw.dim()
+        return self._get_vision_feature(items, video=True)
 
+    def _get_vision_feature(
+        self, items: List[MultimodalDataItem], *, video: bool
+    ) -> torch.Tensor:
+        grids = [
+            item.video_grid_thw if video else item.image_grid_thw for item in items
+        ]
+        if len(items) == 1:
+            pixel_values, grid_thw = items[0].feature, grids[0]
+        else:
+            pixel_values = torch.cat([item.feature for item in items], dim=0)
+            grid_thw = torch.cat(grids, dim=0)
         features = self.vision_tower(
             pixel_values,
-            video_grid_thw,
-            pool_factor=self.vision_tower.video_pool_factor,
+            grid_thw.cpu(),
+            pool_factor=self.vision_tower.video_pool_factor if video else 1,
         )
         features = self.vision_adapter(features)
         features, _ = self.vision_projection(features)
@@ -1126,7 +1099,12 @@ class MuseGlimmerForConditionalGeneration(MuseGlimmerForCausalLM):
                 if forward_batch.input_embeds is not None:
                     forward_batch.input_embeds.copy_(input_embeds)
                     input_embeds = forward_batch.input_embeds
-            hidden_states = self.model(None, positions, forward_batch, input_embeds)
+            hidden_states = self.model(
+                input_ids=None,
+                positions=positions,
+                forward_batch=forward_batch,
+                input_embeds=input_embeds,
+            )
         else:
             hidden_states = general_mm_embed_routine(
                 input_ids=input_ids,
