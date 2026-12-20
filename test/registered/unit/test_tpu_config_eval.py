@@ -262,6 +262,26 @@ class TestAccuracyRecipes(unittest.TestCase):
         self.assertEqual(declared, set(self.MULTIHOST))
 
 
+class TestGlimmerBlackholeRecipe(unittest.TestCase):
+    def test_local_checkpoint_and_mixed_precision(self):
+        recipe = load_recipe("recipe/configs/muse_glimmer_15/blackhole.py")
+        plan = plan_launch(recipe, {"MODEL": "/weights/glimmer"})
+        args = plan.config.server_args
+        self.assertEqual(args["model_path"], "/weights/glimmer")
+        self.assertEqual(args["host"], "127.0.0.1")
+        self.assertIn("--no-allow-local-media-files", plan.command)
+        self.assertEqual(plan.env["LIBTT_TPU_COMPAT"], "1")
+        self.assertEqual(plan.env["SGLANG_PLATFORM"], "tpu_oot")
+        self.assertEqual(args["tp_size"], 4)
+        self.assertEqual(args["kv_cache_dtype"], "bfloat16")
+        self.assertEqual(args["quantization"], "fp8")
+        self.assertIn("self_attn", plan.env["SGLANG_FP8_IGNORED_LAYERS"].split(","))
+        self.assertEqual(args["mm_attention_backend"], "sdpa")
+        self.assertEqual(max(args["tpu_compile_bs"]), args["max_running_requests"])
+        self.assertEqual(max(args["tpu_compile_tokens"]), args["chunked_prefill_size"])
+        self.assertEqual(args["chunked_prefill_size"], args["max_prefill_tokens"])
+
+
 class TestKimiK3Recipes(unittest.TestCase):
     def test_host_launch_switches_stay_on_the_k31_native_decode(self):
         """The host-side decode launch switches and the VMEM right-size were

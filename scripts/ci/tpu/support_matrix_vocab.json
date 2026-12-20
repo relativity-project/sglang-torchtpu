@@ -13,6 +13,9 @@
     "multihost": "Multi-host"
   },
   "models": {
+    "muse-glimmer-1.5": {
+      "name": "Muse Glimmer 1.5 (reduced checkpoint)"
+    },
     "muse-spark-open-816b-a42b": {
       "name": "Muse Spark Open 816B-A42B NVFP4"
     },
